@@ -1,16 +1,98 @@
 import { useState, useEffect } from 'react';
-import { getMaquinas, createMaquina, updateMaquina, deleteMaquina, getIngresos, getGastos, createIngreso, createGasto, createCombustible, getCombustible, deleteIngreso, deleteGasto, deleteCombustible, createHora, getOperadoresAPI } from '../../api';
+import { usePaginacion, Paginacion } from '../../utils/Paginacion';
+import {
+    getMaquinas, createMaquina, updateMaquina, deleteMaquina,
+    getIngresos, getGastos, createIngreso, createGasto, updateGasto,
+    createCombustible, getCombustible, deleteIngreso, deleteGasto, deleteCombustible,
+    createHora, getOperadoresAPI,
+    getFaenaActiva, createFaena, cerrarFaena, getFaenas,
+    crearEnlace, getEnlaces, revocarEnlace, getVistasEnlace,
+    leerFacturaIA,
+} from '../../api';
 import { useToast } from '../../utils/toast';
 import { useConfirm } from '../../utils/ConfirmModal';
-import { Tractor, Plus, Check, Pencil, Trash2, Settings, ClipboardList, TrendingUp, TrendingDown, Fuel, Clock, Leaf, Box } from 'lucide-react';
+import MoneyInput from '../../utils/MoneyInput';
+import {
+    Tractor, Plus, Check, Pencil, Trash2, Settings, ClipboardList,
+    TrendingUp, TrendingDown, Fuel, Clock, Leaf, Box, FileText, Paperclip, X,
+    Briefcase, StopCircle, Search, AlertTriangle, Calendar, Share2, Copy, Trash, Sparkles, Loader, Users, ChevronLeft,
+    Target, Eye,
+} from 'lucide-react';
 import { GiBulldozer } from 'react-icons/gi';
 import { TbBackhoe } from 'react-icons/tb';
+import { guardarFactura, eliminarFactura, abrirFactura } from '../../utils/facturaAPI';
+import { useSortable } from '../../utils/useSortable';
 
 const IcoMaquina = ({ tipo, size = 22 }) => {
     if (tipo === 'Excavadora') return <TbBackhoe size={size} />;
     if (tipo === 'Bulldozer')  return <GiBulldozer size={size} />;
     return <Tractor size={size} />;
 };
+
+const isoLocal   = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+const parseLocal = (str) => { const [y, m, d] = str.split('-').map(Number); return new Date(y, m - 1, d); };
+
+// Pronostica las horas que la máquina alcanzará a trabajar antes de fin de mes, a partir
+// de su propio patrón histórico: qué días de la semana suele trabajar y cuántas horas hace
+// esos días (no asume un calendario fijo de días hábiles — se basa en los datos reales).
+function calcularPronosticoHoras(ingresosHoras, valorHoraMaquina) {
+    const conFecha = ingresosHoras.filter(i => i.fecha);
+    if (conFecha.length === 0) return null;
+
+    const hoyD = new Date();
+    const hoyStr = isoLocal(hoyD);
+    const inicioMesStr = `${hoyD.getFullYear()}-${String(hoyD.getMonth() + 1).padStart(2, '0')}-01`;
+    const finMes = new Date(hoyD.getFullYear(), hoyD.getMonth() + 1, 0);
+
+    const horasEsteMes = conFecha
+        .filter(i => i.fecha >= inicioMesStr && i.fecha <= hoyStr)
+        .reduce((a, i) => a + (Number(i.cantidad) || 0), 0);
+
+    // Ventana de historial para el patrón semanal: hasta 60 días atrás, o desde el primer registro
+    const primerRegistro = parseLocal(conFecha.map(i => i.fecha).sort()[0]);
+    const limite60 = new Date(hoyD); limite60.setDate(limite60.getDate() - 60);
+    const ventanaInicio = primerRegistro > limite60 ? primerRegistro : limite60;
+
+    const horasPorFecha = {};
+    conFecha.forEach(i => { horasPorFecha[i.fecha] = (horasPorFecha[i.fecha] || 0) + (Number(i.cantidad) || 0); });
+
+    const ocurrencias = Array(7).fill(0);
+    const diasTrabajados = Array(7).fill(0);
+    const sumaHoras = Array(7).fill(0);
+    for (let d = new Date(ventanaInicio); d <= hoyD; d.setDate(d.getDate() + 1)) {
+        const dow = d.getDay();
+        ocurrencias[dow]++;
+        const horas = horasPorFecha[isoLocal(d)] || 0;
+        if (horas > 0) { diasTrabajados[dow]++; sumaHoras[dow] += horas; }
+    }
+
+    if (diasTrabajados.reduce((a, b) => a + b, 0) < 3) return null; // historial insuficiente
+
+    // Horas esperadas por cada ocurrencia de ese día de la semana = frecuencia con que se
+    // trabaja ese día × promedio de horas cuando sí se trabaja (naturalmente maneja "solo
+    // trabajamos la mitad de los sábados" sin necesidad de reglas fijas)
+    const horasEsperadasPorDia = Array(7).fill(0).map((_, dow) => {
+        const frecuencia = ocurrencias[dow] > 0 ? diasTrabajados[dow] / ocurrencias[dow] : 0;
+        const promedio    = diasTrabajados[dow] > 0 ? sumaHoras[dow] / diasTrabajados[dow] : 0;
+        return frecuencia * promedio;
+    });
+
+    let horasRestantes = 0, diasRestantes = 0;
+    for (let d = new Date(hoyD); d <= finMes; d.setDate(d.getDate() + 1)) {
+        if (isoLocal(d) === hoyStr) continue; // hoy ya está contado en horasEsteMes
+        horasRestantes += horasEsperadasPorDia[d.getDay()];
+        diasRestantes++;
+    }
+
+    const totalProyectado = horasEsteMes + horasRestantes;
+    return {
+        horasEsteMes: Math.round(horasEsteMes * 10) / 10,
+        horasRestantes: Math.round(horasRestantes * 10) / 10,
+        totalProyectado: Math.round(totalProyectado * 10) / 10,
+        ingresoProyectado: Math.round(totalProyectado * (valorHoraMaquina || 0)),
+        diasRestantes,
+    };
+}
 
 const TIPOS_TRABAJO = {
     Excavadora: ['Horas', 'Hectáreas', 'M³'],
@@ -24,6 +106,9 @@ const TODOS_TIPOS = [
 
 const fmt = (v) => '$' + (Number(v) || 0).toLocaleString('es-CO');
 const estadoClass = (e) => e === 'Activa' ? 'ea' : e === 'En mantenimiento' ? 'em' : 'ef';
+const hoy = () => new Date().toISOString().split('T')[0];
+
+const CATEGORIAS_BASE_GASTO = ['Reparación', 'Repuestos', 'Lubricantes', 'Combustible', 'Mantenimiento', 'Otros'];
 
 const FORM_VACIO = { nombre: '', tipo: '', placa: '', horometroActual: 0, estado: 'Activa', operadorNombre: '', valorHoraOperador: 0, valorHoraMaquina: 0 };
 
@@ -31,7 +116,7 @@ function Maquinaria({ vistaInicial = 'lista' }) {
     const toast = useToast();
     const { confirm, ConfirmUI } = useConfirm();
     const [maquinas, setMaquinas] = useState([]);
-    const [vista, setVista] = useState(vistaInicial); // lista | nueva | editar | detalle
+    const [vista, setVista] = useState(vistaInicial);
     const [maqActual, setMaqActual] = useState(null);
     const [form, setForm] = useState(FORM_VACIO);
     const [operadoresAPI, setOperadoresAPI] = useState([]);
@@ -58,7 +143,6 @@ function Maquinaria({ vistaInicial = 'lista' }) {
             deleteMaquina(id).then(() => { cargar(); toast('Máquina eliminada'); }).catch(console.error);
     };
 
-    // ── VISTA DETALLE ──────────────────────────────────────────
     if (vista === 'detalle' && maqActual) {
         return <DetalleMaquina
             maquina={maqActual}
@@ -68,7 +152,6 @@ function Maquinaria({ vistaInicial = 'lista' }) {
         />;
     }
 
-    // ── FORMULARIO NUEVA / EDITAR ──────────────────────────────
     if (vista === 'nueva' || vista === 'editar') return (
         <div style={{ display: 'flex', flexDirection: 'column', height: '100%' }}>
             <div className="topbar">
@@ -105,12 +188,12 @@ function Maquinaria({ vistaInicial = 'lista' }) {
                                 ))}
                             </select>
                         </div>
-                        <div><label className="fl">Valor hora operador ($)</label><input className="fi" type="number" name="valorHoraOperador" value={form.valorHoraOperador} onChange={hc} placeholder="Ej: 15000" /></div>
+                        <div><label className="fl">Valor hora operador ($)</label><MoneyInput className="fi" name="valorHoraOperador" value={form.valorHoraOperador} onChange={hc} placeholder="Ej: 15.000" /></div>
                     </div>
                     <div className="fg2">
                         <div>
                             <label className="fl">Valor hora máquina al cliente ($)</label>
-                            <input className="fi" type="number" name="valorHoraMaquina" value={form.valorHoraMaquina} onChange={hc} placeholder="Ej: 180000" />
+                            <MoneyInput className="fi" name="valorHoraMaquina" value={form.valorHoraMaquina} onChange={hc} placeholder="Ej: 180.000" />
                             <span style={{ fontSize: '11px', color: '#6b7a8d' }}>Lo que cobra la máquina por hora trabajada</span>
                         </div>
                         <div>
@@ -131,7 +214,6 @@ function Maquinaria({ vistaInicial = 'lista' }) {
         </div>
     );
 
-    // ── LISTA ──────────────────────────────────────────────────
     return (
         <>{ConfirmUI}
         <div style={{ display: 'flex', flexDirection: 'column', height: '100%' }}>
@@ -176,7 +258,44 @@ function Maquinaria({ vistaInicial = 'lista' }) {
     );
 }
 
-// ══════════════════════════════════════════════════════════════
+function FiltroRango({ rangoFiltro, setRangoFiltro, fechaDesde, setFechaDesde, fechaHasta, setFechaHasta }) {
+    return (
+        <div style={{ display: 'flex', gap: '6px', marginBottom: '12px', flexWrap: 'wrap', alignItems: 'center' }}>
+            {[
+                { key: 'periodo', label: 'Periodo activo' },
+                { key: 'todo',    label: 'Todo' },
+                { key: 'mes',     label: 'Este mes' },
+                { key: 'ultimo',  label: 'Mes anterior' },
+                { key: 'anio',    label: 'Este año' },
+                { key: 'rango',   label: 'Personalizado' },
+            ].map(f => (
+                <button key={f.key}
+                    onClick={() => setRangoFiltro(f.key)}
+                    style={{
+                        padding: '5px 14px', borderRadius: '20px', fontSize: '12px', fontWeight: '600', cursor: 'pointer', border: 'none',
+                        background: rangoFiltro === f.key ? '#1a2d42' : '#f0f2f5',
+                        color: rangoFiltro === f.key ? '#fff' : '#6b7a8d',
+                        transition: 'all .15s',
+                    }}>
+                    {f.label}
+                </button>
+            ))}
+            {rangoFiltro === 'rango' && (
+                <>
+                    <input type="date" className="fi"
+                        style={{ margin: 0, width: 'auto', padding: '4px 10px', fontSize: '12px' }}
+                        value={fechaDesde} onChange={e => setFechaDesde(e.target.value)} />
+                    <span style={{ fontSize: '12px', color: '#6b7a8d' }}>→</span>
+                    <input type="date" className="fi"
+                        style={{ margin: 0, width: 'auto', padding: '4px 10px', fontSize: '12px' }}
+                        value={fechaHasta} onChange={e => setFechaHasta(e.target.value)} />
+                </>
+            )}
+        </div>
+    );
+}
+
+// ═══════════════════════════════════════════════════════════════
 // DETALLE MÁQUINA
 // ══════════════════════════════════════════════════════════════
 function DetalleMaquina({ maquina, onVolver, onEditar, onActualizar }) {
@@ -187,110 +306,426 @@ function DetalleMaquina({ maquina, onVolver, onEditar, onActualizar }) {
     const [gastos, setGastos] = useState([]);
     const [combustibles, setCombustibles] = useState([]);
     const [maq, setMaq] = useState(maquina);
+    const [operadoresAPI, setOperadoresAPI] = useState([]);
+
+    // Faena
+    const [faenaActiva, setFaenaActiva] = useState(null);
+    const [formFaena, setFormFaena] = useState({ nombreObra: '', cliente: '', fechaInicio: hoy(), nota: '' });
+    const [mostrarFormFaena, setMostrarFormFaena] = useState(false);
+
+    // Compartir
+    const [modalCompartir, setModalCompartir] = useState(false);
+    const [enlaces, setEnlaces] = useState([]);
+    const [nombreEnlace, setNombreEnlace] = useState('');
+    const [cargandoEnlaces, setCargandoEnlaces] = useState(false);
+    const [faenasCompartir, setFaenasCompartir] = useState([]);
+    const [alcanceCompartir, setAlcanceCompartir] = useState(''); // '' = toda la máquina, o el id de una faena
+    const [vistasAbiertas, setVistasAbiertas] = useState(null); // token del enlace cuyas visitas se están mostrando
+    const [vistasPorToken, setVistasPorToken] = useState({});
+    const [cargandoVistas, setCargandoVistas] = useState(false);
+
+    // Búsqueda en tablas
+    const [buscarIng, setBuscarIng] = useState('');
+    const [buscarGas, setBuscarGas] = useState('');
+    const [buscarComb, setBuscarComb] = useState('');
+
+    // Rango de fechas para las tablas de Ingresos/Gastos/Combustible (independiente del periodo activo)
+    const [rangoFiltro, setRangoFiltro] = useState('periodo'); // 'periodo' | 'todo' | 'mes' | 'ultimo' | 'anio' | 'rango'
+    const [fechaDesdeMaq, setFechaDesdeMaq] = useState('');
+    const [fechaHastaMaq, setFechaHastaMaq] = useState('');
+
+    // "¿Cuántas horas se han hecho desde tal fecha?" — usa todo el historial de la máquina
+    const [fechaDesdeHoras, setFechaDesdeHoras] = useState('');
+
+    // Socios
+    const [socios, setSocios] = useState(() => {
+        try { return JSON.parse(localStorage.getItem(`mc_socios_${maquina.id}`) || '[]'); }
+        catch { return []; }
+    });
+    const [nuevoSocio, setNuevoSocio] = useState({ nombre: '', porcentaje: '' });
+    const [montoSocios, setMontoSocios] = useState('');
+    const guardarSocios = (lista) => {
+        setSocios(lista);
+        localStorage.setItem(`mc_socios_${maquina.id}`, JSON.stringify(lista));
+    };
+    const agregarSocio = () => {
+        const nombre = nuevoSocio.nombre.trim();
+        const pct = parseFloat(nuevoSocio.porcentaje);
+        if (!nombre || isNaN(pct) || pct <= 0) return toast('Completa nombre y porcentaje válido', 'e');
+        guardarSocios([...socios, { nombre, porcentaje: pct }]);
+        setNuevoSocio({ nombre: '', porcentaje: '' });
+    };
+    const eliminarSocioFn = (i) => guardarSocios(socios.filter((_, idx) => idx !== i));
+    const sumaPct = socios.reduce((s, x) => s + Number(x.porcentaje || 0), 0);
+
+    useEffect(() => {
+        getOperadoresAPI().then(r => setOperadoresAPI(r.data || [])).catch(() => {});
+    }, []);
 
     // Registro trabajo
     const [tipoTrabajo, setTipoTrabajo] = useState('Horas');
+    useEffect(() => {
+        if (tipoTrabajo === 'Horas') {
+            setValorUnitario(String(maq.valorHoraMaquina || ''));
+            setHorometroFin(String(maq.horometroActual || ''));
+        } else {
+            setValorUnitario('');
+        }
+    }, [tipoTrabajo]);
     const [cantidad, setCantidad] = useState('');
-    const [valorUnitario, setValorUnitario] = useState('');
-    const [fechaTrabajo, setFechaTrabajo] = useState(new Date().toISOString().split('T')[0]);
+    const [horometroFin, setHorometroFin] = useState(String(maq.horometroActual || ''));
+    const [valorUnitario, setValorUnitario] = useState(String(maq.valorHoraMaquina || ''));
+    const [fechaTrabajo, setFechaTrabajo] = useState(hoy());
     const [descTrabajo, setDescTrabajo] = useState('');
 
     // Gastos
-    const [gastoForm, setGastoForm] = useState({ descripcion: '', monto: '', categoria: 'Reparación', fecha: new Date().toISOString().split('T')[0] });
+    const GASTO_VACIO = { descripcion: '', monto: '', categoria: 'Reparación', fecha: hoy() };
+    const [gastoForm, setGastoForm] = useState(GASTO_VACIO);
+    const [gastoFactura, setGastoFactura] = useState(null);
+    const [facturasIds, setFacturasIds] = useState(new Set());
+    // Categorías sugeridas: la lista base + las que ya se han usado en esta máquina (evita
+    // que cada quien invente una variante distinta de la misma categoría, ej. "Otro"/"Otros")
+    const categoriasGasto = Array.from(new Set([...CATEGORIAS_BASE_GASTO, ...gastos.map(g => g.categoria).filter(Boolean)]));
+    const [editandoGastoId, setEditandoGastoId] = useState(null);
+    const [cargandoIA, setCargandoIA] = useState(false);
+
+    const editarGasto = (g) => {
+        setGastoForm({ descripcion: g.descripcion, monto: String(g.monto || ''), categoria: g.categoria || 'Reparación', fecha: g.fecha });
+        setEditandoGastoId(g.id);
+        setGastoFactura(null);
+    };
+    const cancelarEditar = () => { setEditandoGastoId(null); setGastoForm(GASTO_VACIO); setGastoFactura(null); };
+
+    const leerConIA = async (e) => {
+        const archivo = e.target.files[0];
+        if (!archivo) return;
+        setGastoFactura(archivo);
+        setCargandoIA(true);
+        try {
+            const fd = new FormData();
+            fd.append('file', archivo);
+            const { data } = await leerFacturaIA(fd);
+            console.log('IA respuesta:', data);
+            const desc  = data.descripcion ?? '';
+            const monto = data.monto != null ? String(data.monto) : '';
+            const cat   = data.categoria ?? 'Reparación';
+            const fecha = data.fecha ?? hoy();
+            setGastoForm({ descripcion: desc, monto, categoria: cat, fecha });
+            if (desc || monto) {
+                toast(`Formulario llenado con IA — revisa y guarda`, 's');
+            } else {
+                toast('IA no pudo leer el documento. Ingresa los datos manualmente.', 'e');
+            }
+        } catch (err) {
+            console.error('IA error:', err);
+            const msg = err?.response?.data?.error;
+            toast(msg ? `IA: ${msg}` : 'No se pudo leer el documento', 'e');
+        } finally {
+            setCargandoIA(false);
+            e.target.value = '';
+        }
+    };
 
     // Combustible
     const [galones, setGalones] = useState('');
     const [precioPorGalon, setPrecioPorGalon] = useState('');
-    const [fechaComb, setFechaComb] = useState(new Date().toISOString().split('T')[0]);
+    const [fechaComb, setFechaComb] = useState(hoy());
     const [horoComb, setHoroComb] = useState(maq.horometroActual || 0);
 
-    useEffect(() => { cargarDatos(); }, []);
+    useEffect(() => { cargarTodo(); }, []);
+
+    const cargarFaena = () =>
+        getFaenaActiva(maq.nombre)
+            .then(r => setFaenaActiva(r.data))
+            .catch(() => setFaenaActiva(null));
+
+    const refreshGastos = () =>
+        getGastos().then(r => {
+            const filtrados = r.data.filter(g => g.maquinaNombre === maq.nombre);
+            setGastos(filtrados);
+            setFacturasIds(new Set(filtrados.filter(g => g.tieneFactura).map(g => String(g.id))));
+        }).catch(console.error);
 
     const cargarDatos = () => {
         getIngresos().then(r => setIngresos(r.data.filter(i => i.maquinaNombre === maq.nombre))).catch(console.error);
-        getGastos().then(r => setGastos(r.data.filter(g => g.maquinaNombre === maq.nombre))).catch(console.error);
+        refreshGastos();
         getCombustible().then(r => setCombustibles(r.data.filter(c => c.maquinaNombre === maq.nombre))).catch(console.error);
     };
 
-    const totalIngresos = ingresos.reduce((a, i) => a + (i.total || 0), 0);
-    const totalGastos = gastos.reduce((a, g) => a + (g.monto || 0), 0);
-    const tiposPermitidos = TIPOS_TRABAJO[maq.tipo] || ['Horas'];
+    const cargarTodo = () => { cargarDatos(); cargarFaena(); };
 
-    const totalTrabajo = parseFloat(cantidad || 0) * parseFloat(valorUnitario || 0);
-    const nuevoHoro = tipoTrabajo === 'Horas' ? (maq.horometroActual || 0) + parseFloat(cantidad || 0) : maq.horometroActual;
+    const abrirCompartir = () => {
+        setModalCompartir(true);
+        setAlcanceCompartir('');
+        setCargandoEnlaces(true);
+        getEnlaces().then(r => {
+            const propios = (r.data || []).filter(e => e.maquinaNombre === maq.nombre);
+            setEnlaces(propios);
+        }).catch(() => {}).finally(() => setCargandoEnlaces(false));
+        getFaenas().then(r => {
+            setFaenasCompartir((r.data || []).filter(f => f.maquinaNombre === maq.nombre));
+        }).catch(() => {});
+    };
+
+    const crearNuevoEnlace = () => {
+        const faenaElegida = alcanceCompartir ? faenasCompartir.find(f => String(f.id) === alcanceCompartir) : null;
+        const etiquetaPorDefecto = faenaElegida ? `${maq.nombre} — ${faenaElegida.nombreObra}` : `Enlace de ${maq.nombre}`;
+        crearEnlace({ maquinaId: maq.id, nombre: nombreEnlace || etiquetaPorDefecto, faenaId: alcanceCompartir ? Number(alcanceCompartir) : null })
+            .then(r => { setEnlaces(prev => [...prev, r.data]); setNombreEnlace(''); setAlcanceCompartir(''); toast('Enlace creado'); })
+            .catch(() => toast('Error al crear enlace', 'e'));
+    };
+
+    const revocar = (token) => {
+        revocarEnlace(token)
+            .then(() => { setEnlaces(prev => prev.filter(e => e.token !== token)); toast('Enlace revocado'); })
+            .catch(() => toast('Error al revocar', 'e'));
+    };
+
+    const copiarLink = (token) => {
+        const url = `${window.location.origin}${window.location.pathname}?token=${token}`;
+        navigator.clipboard.writeText(url).then(() => toast('Enlace copiado'));
+    };
+
+    const toggleVistas = (token) => {
+        if (vistasAbiertas === token) { setVistasAbiertas(null); return; }
+        setVistasAbiertas(token);
+        if (vistasPorToken[token]) return;
+        setCargandoVistas(true);
+        getVistasEnlace(token)
+            .then(r => setVistasPorToken(prev => ({ ...prev, [token]: r.data || [] })))
+            .catch(() => setVistasPorToken(prev => ({ ...prev, [token]: [] })))
+            .finally(() => setCargandoVistas(false));
+    };
+
+    // Filtrar por faena activa
+    const ingFaena  = faenaActiva ? ingresos.filter(i => String(i.faenaId) === String(faenaActiva.id)) : [];
+    const gasFaena  = faenaActiva ? gastos.filter(g => String(g.faenaId) === String(faenaActiva.id)) : [];
+    const combFaena = faenaActiva ? combustibles.filter(c => String(c.faenaId) === String(faenaActiva.id)) : [];
+
+    // Horas trabajadas en la faena actual
+    const horasFaena = ingFaena.filter(i => i.tipoTrabajo === 'Horas').reduce((a, i) => a + (Number(i.cantidad) || 0), 0);
+
+    // Totales de la faena
+    const totalIngresos = ingFaena.reduce((a, i) => a + (i.total || 0), 0);
+    const totalGastos   = gasFaena.reduce((a, g) => a + (g.monto || 0), 0);
+
+    // Pronóstico de horas a fin de mes, basado en TODO el historial de la máquina (no solo el periodo actual)
+    const pronostico = calcularPronosticoHoras(ingresos.filter(i => i.tipoTrabajo === 'Horas'), maq.valorHoraMaquina);
+
+    // Horas trabajadas desde una fecha elegida, sobre todo el historial de la máquina
+    const ingHorasDesde = fechaDesdeHoras
+        ? ingresos.filter(i => i.tipoTrabajo === 'Horas' && i.fecha && i.fecha >= fechaDesdeHoras)
+        : [];
+    const horasDesdeFecha = ingHorasDesde.reduce((a, i) => a + (Number(i.cantidad) || 0), 0);
+
+    const ingFiltrados  = ingFaena.filter(i =>
+        !buscarIng || i.descripcion?.toLowerCase().includes(buscarIng.toLowerCase()) || i.tipoTrabajo?.toLowerCase().includes(buscarIng.toLowerCase())
+    );
+    const gasFiltrados  = gasFaena.filter(g =>
+        !buscarGas || g.descripcion?.toLowerCase().includes(buscarGas.toLowerCase()) || g.categoria?.toLowerCase().includes(buscarGas.toLowerCase())
+    );
+    const { sorted: ingOrdenados, Th: ThIng } = useSortable(ingFiltrados, 'fecha', 'desc');
+    const { sorted: gasOrdenados }            = useSortable(gasFiltrados, 'fecha', 'desc');
+    const pagIngs = usePaginacion(ingOrdenados, 20);
+
+    // Tablas de Ingresos/Gastos/Combustible (tabs 2-4): respetan rangoFiltro además del periodo
+    // activo — "periodo" reproduce exactamente lo de arriba, el resto navega todo el historial
+    // de la máquina por fecha, sin depender de si hay un periodo activo.
+    const porFechaMaq = (arr) => {
+        if (rangoFiltro === 'todo') return arr;
+        if (rangoFiltro === 'rango') {
+            return arr.filter(x => {
+                const f = x.fecha || '';
+                if (fechaDesdeMaq && f < fechaDesdeMaq) return false;
+                if (fechaHastaMaq && f > fechaHastaMaq) return false;
+                return true;
+            });
+        }
+        const hoyD = new Date();
+        let prefix;
+        if (rangoFiltro === 'mes')    prefix = hoyD.toISOString().slice(0, 7);
+        else if (rangoFiltro === 'ultimo') { const d = new Date(hoyD); d.setMonth(d.getMonth() - 1); prefix = d.toISOString().slice(0, 7); }
+        else if (rangoFiltro === 'anio')   prefix = String(hoyD.getFullYear());
+        return prefix ? arr.filter(x => x.fecha?.startsWith(prefix)) : arr;
+    };
+    const ingBaseF  = rangoFiltro === 'periodo' ? ingFaena  : porFechaMaq(ingresos);
+    const gasBaseF  = rangoFiltro === 'periodo' ? gasFaena  : porFechaMaq(gastos);
+    const combBaseF = rangoFiltro === 'periodo' ? combFaena : porFechaMaq(combustibles);
+    const ingFiltradosF  = ingBaseF.filter(i =>
+        !buscarIng || i.descripcion?.toLowerCase().includes(buscarIng.toLowerCase()) || i.tipoTrabajo?.toLowerCase().includes(buscarIng.toLowerCase())
+    );
+    const gasFiltradosF  = gasBaseF.filter(g =>
+        !buscarGas || g.descripcion?.toLowerCase().includes(buscarGas.toLowerCase()) || g.categoria?.toLowerCase().includes(buscarGas.toLowerCase())
+    );
+    const combFiltradosF = combBaseF.filter(c =>
+        !buscarComb || String(c.galones).includes(buscarComb) || c.fecha?.includes(buscarComb)
+    );
+    const { sorted: ingOrdenadosF,  Th: ThIngF  } = useSortable(ingFiltradosF,  'fecha', 'desc');
+    const { sorted: gasOrdenadosF,  Th: ThGasF  } = useSortable(gasFiltradosF,  'fecha', 'desc');
+    const { sorted: combOrdenadosF, Th: ThCombF } = useSortable(combFiltradosF, 'fecha', 'desc');
+    const pagIngsF  = usePaginacion(ingOrdenadosF, 20);
+    const pagGasF   = usePaginacion(gasOrdenadosF, 20);
+    const pagCombF  = usePaginacion(combOrdenadosF, 20);
+    const totalIngF  = ingOrdenadosF.reduce((a, i) => a + (Number(i.total) || 0), 0);
+    const totalGasF  = gasOrdenadosF.reduce((a, g) => a + (Number(g.monto) || 0), 0);
+    const totalCombF = combOrdenadosF.reduce((a, c) => a + (Number(c.total) || 0), 0);
+
+    const tiposPermitidos = TIPOS_TRABAJO[maq.tipo] || ['Horas'];
+    // Para 'Horas' las horas se derivan del horómetro (fin - inicio), no se digitan a mano
+    // Redondeado a 1 decimal para evitar arrastrar errores de coma flotante (ej: 11.199999999999999)
+    const horasCalculadas = Math.round((parseFloat(horometroFin || 0) - (maq.horometroActual || 0)) * 10) / 10;
+    const cantidadEfectiva = tipoTrabajo === 'Horas' ? horasCalculadas : parseFloat(cantidad || 0);
+    const totalTrabajo = cantidadEfectiva * parseFloat(valorUnitario || 0);
+    const nuevoHoro = tipoTrabajo === 'Horas' ? parseFloat(horometroFin || 0) : maq.horometroActual;
     const totalComb = parseFloat(galones || 0) * parseFloat(precioPorGalon || 0);
 
     const registrarTrabajo = () => {
-        if (!cantidad || !valorUnitario) return toast('Completa cantidad y valor unitario', 'e');
+        if (tipoTrabajo === 'Horas') {
+            if (!horometroFin || !valorUnitario) return toast('Completa el horómetro final y el valor unitario', 'e');
+            if (horasCalculadas <= 0) return toast('El horómetro final debe ser mayor al inicial', 'e');
+        } else if (!cantidad || !valorUnitario) {
+            return toast('Completa cantidad y valor unitario', 'e');
+        }
+        const horometroInicioAlRegistrar = maq.horometroActual || 0;
         const payload = {
-            maquinaNombre: maq.nombre, tipoTrabajo, cantidad: parseFloat(cantidad),
+            maquinaNombre: maq.nombre, tipoTrabajo, cantidad: cantidadEfectiva,
             valorUnitario: parseFloat(valorUnitario),
-            total: parseFloat(cantidad) * parseFloat(valorUnitario),
-            fecha: fechaTrabajo, descripcion: descTrabajo || `${tipoTrabajo} – ${maq.nombre}`
+            total: cantidadEfectiva * parseFloat(valorUnitario),
+            fecha: fechaTrabajo, descripcion: descTrabajo || `${tipoTrabajo} – ${maq.nombre}`,
+            ...(tipoTrabajo === 'Horas' ? { horometroInicio: horometroInicioAlRegistrar, horometroFin: nuevoHoro } : {}),
         };
-        createIngreso(payload).then(() => {
+        const tempId = `tmp_${Date.now()}`;
+        const optimista = { ...payload, id: tempId, faenaId: faenaActiva?.id ?? null };
+        setIngresos(prev => [...prev, optimista]);
+        if (tipoTrabajo === 'Horas') {
+            const maqActualizada = { ...maq, horometroActual: nuevoHoro };
+            setMaq(maqActualizada);
+            onActualizar(maqActualizada);
+            setHorometroFin(String(nuevoHoro));
+        }
+        setCantidad(''); setValorUnitario(''); setDescTrabajo('');
+        toast('Trabajo registrado');
+
+        createIngreso(payload).then(res => {
+            if (res?.data) setIngresos(prev => prev.map(i => i.id === tempId ? res.data : i));
             const promises = [];
             if (tipoTrabajo === 'Horas') {
                 const maqActualizada = { ...maq, horometroActual: nuevoHoro };
-                promises.push(
-                    updateMaquina(maq.id, maqActualizada).then(() => {
-                        setMaq(maqActualizada);
-                        onActualizar(maqActualizada);
-                    })
-                );
+                promises.push(updateMaquina(maq.id, maqActualizada));
                 if (maq.operadorNombre) {
-                    promises.push(
-                        createHora({
-                            operadorNombre:  maq.operadorNombre,
-                            maquinaNombre:   maq.nombre,
-                            fecha:           fechaTrabajo,
-                            horas:           parseFloat(cantidad),
-                            valorHora:       maq.valorHoraOperador || 0,
-                            horometroInicio: maq.horometroActual || 0,
-                            horometroFin:    nuevoHoro,
-                        })
-                    );
-                    promises.push(
-                        createGasto({
-                            maquinaNombre: maq.nombre,
-                            descripcion:   `Salario ${maq.operadorNombre} — ${cantidad} hrs`,
-                            categoria:     'Salarios',
-                            monto:         parseFloat(cantidad) * (maq.valorHoraOperador || 0),
-                            fecha:         fechaTrabajo,
-                        })
-                    );
+                    const operadorObjetivo = operadoresAPI.find(o => o.nombre === maq.operadorNombre);
+                    promises.push(createHora({
+                        operador_id:     operadorObjetivo?.id || null,
+                        operadorNombre:  maq.operadorNombre,
+                        maquinaNombre:   maq.nombre,
+                        fecha:           fechaTrabajo,
+                        horas:           cantidadEfectiva,
+                        valorHora:       maq.valorHoraOperador || 0,
+                        horometroInicio: horometroInicioAlRegistrar,
+                        horometroFin:    nuevoHoro,
+                        ingresoId:       res?.data?.id ?? null,
+                    }));
                 }
             }
             return Promise.all(promises);
-        }).then(() => {
-            cargarDatos();
-            setCantidad(''); setValorUnitario(''); setDescTrabajo('');
-            toast('Trabajo registrado');
-        }).catch(console.error);
+        }).catch(() => {
+            setIngresos(prev => prev.filter(i => i.id !== tempId));
+            toast('Error al guardar — intenta de nuevo', 'e');
+        });
     };
 
     const registrarCombustible = () => {
         if (!galones || !precioPorGalon) return toast('Completa galones y precio', 'e');
-        createCombustible({
+        const combPayload = {
             maquinaNombre: maq.nombre, galones: parseFloat(galones),
             precioPorGalon: parseFloat(precioPorGalon), horometro: parseFloat(horoComb), fecha: fechaComb
-        }).then(() => {
-            cargarDatos();
-            setGalones(''); setPrecioPorGalon('');
-            toast('Carga de combustible registrada');
-        }).catch(console.error);
+        };
+        const tempId = `tmp_${Date.now()}`;
+        setCombustibles(prev => [...prev, { ...combPayload, id: tempId, total: combPayload.galones * combPayload.precioPorGalon }]);
+        setGalones(''); setPrecioPorGalon('');
+        toast('Carga de combustible registrada');
+
+        createCombustible(combPayload).then(res => {
+            if (res?.data) setCombustibles(prev => prev.map(c => c.id === tempId ? res.data : c));
+            refreshGastos();
+        }).catch(() => {
+            setCombustibles(prev => prev.filter(c => c.id !== tempId));
+            toast('Error al registrar — intenta de nuevo', 'e');
+        });
     };
 
-    const eliminarIngreso = async (id) => { if (await confirm('¿Eliminar este ingreso?')) deleteIngreso(id).then(cargarDatos).catch(console.error); };
-    const eliminarGasto   = async (id) => { if (await confirm('¿Eliminar este gasto?'))   deleteGasto(id).then(cargarDatos).catch(console.error); };
-    const eliminarComb    = async (id) => { if (await confirm('¿Eliminar esta carga?'))    deleteCombustible(id).then(cargarDatos).catch(console.error); };
+    const eliminarIngreso = async (id) => {
+        if (!await confirm('¿Eliminar este ingreso?')) return;
+        const prev = ingresos;
+        const item = ingresos.find(i => i.id === id);
+        setIngresos(p => p.filter(i => i.id !== id));
+        // El backend revierte el horómetro de la máquina; reflejamos el mismo ajuste aquí
+        let maqAnterior = null;
+        if (item?.tipoTrabajo === 'Horas' && item.cantidad) {
+            maqAnterior = maq;
+            const maqActualizada = { ...maq, horometroActual: (maq.horometroActual || 0) - item.cantidad };
+            setMaq(maqActualizada);
+            onActualizar(maqActualizada);
+        }
+        deleteIngreso(id).catch(() => {
+            setIngresos(prev);
+            if (maqAnterior) { setMaq(maqAnterior); onActualizar(maqAnterior); }
+            toast('Error al eliminar', 'e');
+        });
+    };
+    const eliminarGasto = async (id) => {
+        if (!await confirm('¿Eliminar este gasto?')) return;
+        const prev = gastos;
+        setGastos(p => p.filter(g => g.id !== id));
+        setFacturasIds(p => { const s = new Set(p); s.delete(String(id)); return s; });
+        deleteGasto(id).catch(() => { setGastos(prev); toast('Error al eliminar', 'e'); });
+        eliminarFactura(id).catch(() => {});
+    };
+    const eliminarComb = async (id) => {
+        if (!await confirm('¿Eliminar esta carga?')) return;
+        const prev = combustibles;
+        setCombustibles(p => p.filter(c => c.id !== id));
+        deleteCombustible(id)
+            .then(() => refreshGastos())
+            .catch(() => { setCombustibles(prev); toast('Error al eliminar', 'e'); });
+    };
+
+    const abrirFaena = async () => {
+        if (!formFaena.nombreObra.trim()) return toast('Escribe el nombre de la obra', 'e');
+        if (maq.estado !== 'Activa') {
+            toast(`Máquina en estado "${maq.estado}" — actualiza el estado si ya está operativa`, 'w');
+        }
+        try {
+            await createFaena({ ...formFaena, maquinaNombre: maq.nombre });
+        } catch (e) {
+            return toast(e.response?.data?.error || 'No se pudo abrir el periodo', 'e');
+        }
+        toast('Periodo abierto — los registros quedan en cero');
+        setMostrarFormFaena(false);
+        setFormFaena({ nombreObra: '', cliente: '', fechaInicio: hoy(), nota: '' });
+        cargarFaena();
+    };
+
+    const handleCerrarFaena = async () => {
+        if (!faenaActiva) return;
+        const ok = await confirm(
+            `¿Rendir cuentas y cerrar el periodo "${faenaActiva.nombreObra}"?\n\nSe archivará el resumen financiero y los registros de esta máquina volverán a cero.`
+        );
+        if (!ok) return;
+        await cerrarFaena(faenaActiva.id).catch(console.error);
+        setFaenaActiva(null);
+        toast('Periodo cerrado — registros en cero. Abre un nuevo periodo cuando la máquina salga.');
+        cargarTodo();
+    };
 
     const TABS = [
         <><ClipboardList size={14} style={{marginRight:'5px',verticalAlign:'middle'}} />Resumen</>,
-        <><Settings size={14} style={{marginRight:'5px',verticalAlign:'middle'}} />Registro Trabajo</>,
+        <><Settings size={14} style={{marginRight:'5px',verticalAlign:'middle'}} />Trabajo</>,
         <><TrendingUp size={14} style={{marginRight:'5px',verticalAlign:'middle'}} />Ingresos</>,
         <><TrendingDown size={14} style={{marginRight:'5px',verticalAlign:'middle'}} />Gastos</>,
         <><Fuel size={14} style={{marginRight:'5px',verticalAlign:'middle'}} />Combustible</>,
+        <><Briefcase size={14} style={{marginRight:'5px',verticalAlign:'middle'}} />Periodo</>,
+        <><Users size={14} style={{marginRight:'5px',verticalAlign:'middle'}} />Socios</>,
     ];
 
     return (
@@ -299,27 +734,50 @@ function DetalleMaquina({ maquina, onVolver, onEditar, onActualizar }) {
             <div className="topbar">
                 <div><h1>{maq.nombre}</h1><p>Detalle financiero y operativo</p></div>
                 <div className="tb-r">
-                    <button className="bs" onClick={onVolver}>← Volver</button>
-                    <button className="bp" onClick={onEditar}><Pencil size={14} style={{marginRight:'5px',verticalAlign:'middle'}} /> Editar</button>
+                    <button className="bs" onClick={onVolver}><ChevronLeft size={15} style={{verticalAlign:'middle'}} /><span className="tb-label">Volver</span></button>
+                    <button className="bs" onClick={abrirCompartir}><Share2 size={14} style={{verticalAlign:'middle'}} /><span className="tb-label" style={{marginLeft:'5px'}}>Compartir</span></button>
+                    <button className="bp" onClick={onEditar}><Pencil size={14} style={{verticalAlign:'middle'}} /><span className="tb-label" style={{marginLeft:'5px'}}>Editar</span></button>
                 </div>
             </div>
             <div className="content"><div className="pad">
 
-                {/* HEADER OSCURO */}
+                {/* HEADER */}
                 <div className="dh">
                     <div className="dhi"><IcoMaquina tipo={maq.tipo} size={28} /></div>
                     <div>
                         <h2>{maq.nombre}</h2>
-                        <p>Placa: {maq.placa} · Operador: {maq.operadorNombre || '—'} · Operador: {fmt(maq.valorHoraOperador)}/hr · Máquina: {fmt(maq.valorHoraMaquina || 0)}/hr</p>
+                        <p>Placa: {maq.placa} · Operador: {maq.operadorNombre || '—'} · {fmt(maq.valorHoraOperador)}/hr operador · {fmt(maq.valorHoraMaquina || 0)}/hr máquina</p>
                     </div>
                     <div className="dhb">
                         <span className={`b ${maq.estado === 'Activa' ? 'ok' : maq.estado === 'En mantenimiento' ? 'pend' : 'falla'}`}>
-                            <span className={`ed`} style={{ background: maq.estado === 'Activa' ? '#27ae60' : maq.estado === 'En mantenimiento' ? '#e8941a' : '#e74c3c' }}></span>
+                            <span className="ed" style={{ background: maq.estado === 'Activa' ? '#27ae60' : maq.estado === 'En mantenimiento' ? '#e8941a' : '#e74c3c' }}></span>
                             {maq.estado}
                         </span>
-                        <span className="b comp" style={{display:'inline-flex',alignItems:'center',gap:'4px'}}><Clock size={12} /> {(maq.horometroActual || 0).toLocaleString('es-CO')} hrs</span>
+                        <span className="b comp" style={{display:'inline-flex',alignItems:'center',gap:'4px'}}>
+                            <Clock size={12} /> {(maq.horometroActual || 0).toLocaleString('es-CO')} hrs horómetro
+                        </span>
+                        {faenaActiva
+                            ? <span className="b ok" style={{display:'inline-flex',alignItems:'center',gap:'4px'}}>
+                                <span style={{width:'7px',height:'7px',borderRadius:'50%',background:'#27ae60',display:'inline-block'}}></span>
+                                Periodo: {faenaActiva.nombreObra}
+                              </span>
+                            : <span className="b falla" style={{display:'inline-flex',alignItems:'center',gap:'4px'}}>
+                                <Briefcase size={11} /> Sin periodo activo
+                              </span>
+                        }
                     </div>
                 </div>
+
+                {/* Sin faena: alerta */}
+                {!faenaActiva && (
+                    <div className="ale" style={{ background: '#fff3e0', borderColor: '#e67e22' }}>
+                        <AlertTriangle size={18} color="#e67e22" />
+                        <div>
+                            <p>Esta máquina no tiene periodo activo</p>
+                            <span className="ale-desc">Ve a la pestaña <strong>Periodo</strong> para abrir uno cuando la máquina salga a trabajar. Sin periodo activo los registros quedan en cero.</span>
+                        </div>
+                    </div>
+                )}
 
                 {/* TABS */}
                 <div className="tabs">
@@ -330,23 +788,38 @@ function DetalleMaquina({ maquina, onVolver, onEditar, onActualizar }) {
                 {tab === 0 && (
                     <>
                         <div className="g4">
-                            <div className="card green"><span className="ci"><TrendingUp size={22} /></span><div className="cl">Ingresos</div><div className="cv">{fmt(totalIngresos)}</div><div className="cs">total generado</div></div>
-                            <div className="card red"><span className="ci"><TrendingDown size={22} /></span><div className="cl">Gastos</div><div className="cv">{fmt(totalGastos)}</div><div className="cs">total gastado</div></div>
+                            <div className="card green"><span className="ci"><TrendingUp size={22} /></span><div className="cl">Ingresos periodo</div><div className="cv">{fmt(totalIngresos)}</div><div className="cs">{faenaActiva ? faenaActiva.nombreObra : 'sin periodo activo'}</div></div>
+                            <div className="card red"><span className="ci"><TrendingDown size={22} /></span><div className="cl">Gastos periodo</div><div className="cv">{fmt(totalGastos)}</div><div className="cs">acumulados</div></div>
                             <div className="card gold"><span className="ci"><TrendingUp size={22} /></span><div className="cl">Utilidad</div><div className="cv" style={{ color: totalIngresos - totalGastos >= 0 ? '#27ae60' : '#e74c3c' }}>{fmt(totalIngresos - totalGastos)}</div><div className="cs">ingresos − gastos</div></div>
-                            <div className="card blue"><span className="ci"><Clock size={22} /></span><div className="cl">Horas</div><div className="cv xl" style={{ color: '#2980b9' }}>{(maq.horometroActual || 0).toLocaleString('es-CO')}</div><div className="cs">horómetro actual</div></div>
+                            <div className="card blue"><span className="ci"><Clock size={22} /></span><div className="cl">Horas periodo</div><div className="cv xl" style={{ color: '#2980b9' }}>{horasFaena.toLocaleString('es-CO')}</div><div className="cs">trabajadas en este periodo</div></div>
                         </div>
+
+                        {pronostico ? (
+                            <div className="ale" style={{ background: '#eef4ff', borderColor: '#2980b9', marginBottom: '16px' }}>
+                                <Target size={18} color="#2980b9" />
+                                <div>
+                                    <p>Pronóstico a fin de mes: <strong>{pronostico.totalProyectado.toLocaleString('es-CO')} hrs</strong> ({fmt(pronostico.ingresoProyectado)})</p>
+                                    <span className="ale-desc">
+                                        {pronostico.horasEsteMes.toLocaleString('es-CO')} hrs ya trabajadas este mes + ~{pronostico.horasRestantes.toLocaleString('es-CO')} hrs proyectadas en los {pronostico.diasRestantes} días que quedan, según el patrón histórico de esta máquina.
+                                    </span>
+                                </div>
+                            </div>
+                        ) : (
+                            <p className="vacio" style={{ marginBottom: '16px' }}>Aún no hay suficiente historial de horas trabajadas para pronosticar fin de mes (se necesitan al menos 3 días registrados).</p>
+                        )}
+
                         <div className="g2">
                             <div className="tbl">
                                 <div className="th"><strong style={{display:'flex',alignItems:'center',gap:'5px'}}><TrendingUp size={14} /> Últimos Ingresos</strong></div>
                                 <div className="tr hdr"><span>Fecha</span><span className="w2">Descripción</span><span>Total</span></div>
-                                {ingresos.slice(0, 5).map(i => <div className="tr" key={i.id}><span>{i.fecha}</span><span className="w2">{i.descripcion}</span><span className="pos">{fmt(i.total)}</span></div>)}
-                                {ingresos.length === 0 && <p className="vacio">Sin ingresos</p>}
+                                {ingOrdenados.slice(0, 5).map(i => <div className="tr" key={i.id}><span>{i.fecha}</span><span className="w2">{i.descripcion}</span><span className="pos">{fmt(i.total)}</span></div>)}
+                                {ingOrdenados.length === 0 && <p className="vacio">Sin ingresos en este periodo</p>}
                             </div>
                             <div className="tbl">
                                 <div className="th"><strong style={{display:'flex',alignItems:'center',gap:'5px'}}><TrendingDown size={14} /> Últimos Gastos</strong></div>
                                 <div className="tr hdr"><span>Fecha</span><span className="w2">Descripción</span><span>Total</span></div>
-                                {gastos.slice(0, 5).map(g => <div className="tr" key={g.id}><span>{g.fecha}</span><span className="w2">{g.descripcion}</span><span className="neg">{fmt(g.monto)}</span></div>)}
-                                {gastos.length === 0 && <p className="vacio">Sin gastos</p>}
+                                {gasOrdenados.slice(0, 5).map(g => <div className="tr" key={g.id}><span>{g.fecha}</span><span className="w2">{g.descripcion}</span><span className="neg">{fmt(g.monto)}</span></div>)}
+                                {gasOrdenados.length === 0 && <p className="vacio">Sin gastos en este periodo</p>}
                             </div>
                         </div>
                     </>
@@ -355,6 +828,12 @@ function DetalleMaquina({ maquina, onVolver, onEditar, onActualizar }) {
                 {/* TAB 1 — REGISTRO TRABAJO */}
                 {tab === 1 && (
                     <>
+                        {!faenaActiva && (
+                            <div className="ale" style={{ background: '#fff3e0', borderColor: '#e67e22' }}>
+                                <AlertTriangle size={16} color="#e67e22" />
+                                <div><p style={{margin:0}}>Sin periodo activo — el registro se guardará pero no quedará en ningún periodo</p></div>
+                            </div>
+                        )}
                         <div className="fc">
                             <h3 style={{display:'flex',alignItems:'center',gap:'8px'}}><Settings size={18} /> Registrar trabajo</h3>
                             <p className="fd">{maq.nombre} — selecciona cómo se midió el trabajo</p>
@@ -371,34 +850,49 @@ function DetalleMaquina({ maquina, onVolver, onEditar, onActualizar }) {
                                     );
                                 })}
                             </div>
+                            {tipoTrabajo === 'Horas' ? (
+                                <div className="fg2">
+                                    <div><label className="fl">Horómetro inicial</label><input className="fi" type="number" value={maq.horometroActual || 0} disabled /></div>
+                                    <div><label className="fl">Horómetro final</label><input className="fi" type="number" value={horometroFin} onChange={e => setHorometroFin(e.target.value)} placeholder="Ej: 110.5" /></div>
+                                </div>
+                            ) : (
+                                <div className="fg2">
+                                    <div><label className="fl">Cantidad ({tipoTrabajo})</label><input className="fi" type="number" value={cantidad} onChange={e => setCantidad(e.target.value)} placeholder="Ej: 8" /></div>
+                                </div>
+                            )}
                             <div className="fg2">
-                                <div><label className="fl">Cantidad ({tipoTrabajo})</label><input className="fi" type="number" value={cantidad} onChange={e => setCantidad(e.target.value)} placeholder="Ej: 8" /></div>
-                                <div><label className="fl">Valor unitario ($)</label><input className="fi" type="number" value={valorUnitario} onChange={e => setValorUnitario(e.target.value)} placeholder="Ej: 120000" /></div>
+                                <div><label className="fl">Valor unitario ($)</label><MoneyInput className="fi" value={valorUnitario} onChange={e => setValorUnitario(e.target.value)} placeholder="Ej: 120.000" /></div>
+                                <div><label className="fl">Fecha</label><input className="fi" type="date" value={fechaTrabajo} onChange={e => setFechaTrabajo(e.target.value)} /></div>
                             </div>
                             <div className="fg2">
-                                <div><label className="fl">Fecha</label><input className="fi" type="date" value={fechaTrabajo} onChange={e => setFechaTrabajo(e.target.value)} /></div>
-                                <div><label className="fl">Descripción (opcional)</label><input className="fi" value={descTrabajo} onChange={e => setDescTrabajo(e.target.value)} placeholder="Ej: Obra Av. 30" /></div>
+                                <div style={{ gridColumn: '1 / -1' }}><label className="fl">Descripción (opcional)</label><input className="fi" value={descTrabajo} onChange={e => setDescTrabajo(e.target.value)} placeholder="Ej: Obra Av. 30" /></div>
                             </div>
                             <div className="rsum">
                                 <h4 style={{display:'flex',alignItems:'center',gap:'6px'}}><ClipboardList size={16} /> Resumen antes de guardar</h4>
                                 <div className="rr"><span>Tipo</span><span>{tipoTrabajo}</span></div>
-                                <div className="rr"><span>Cantidad</span><span>{cantidad || 0} unidades</span></div>
+                                <div className="rr"><span>{tipoTrabajo === 'Horas' ? 'Horas trabajadas' : 'Cantidad'}</span><span>{cantidadEfectiva || 0} {tipoTrabajo === 'Horas' ? 'hrs' : 'unidades'}</span></div>
                                 <div className="rr"><span>Valor unitario</span><span>{fmt(parseFloat(valorUnitario || 0))}</span></div>
-                                {tipoTrabajo === 'Horas' && <div className="rr"><span>Horómetro: antes → después</span><span style={{ color: '#2980b9' }}>{maq.horometroActual || 0} → {nuevoHoro} hrs</span></div>}
+                                {tipoTrabajo === 'Horas' && <div className="rr"><span>Horómetro: antes → después</span><span style={{ color: '#2980b9' }}>{maq.horometroActual || 0} → {horometroFin || 0} hrs</span></div>}
                                 <div className="rr"><span>Total ingreso</span><span className="pos">{fmt(totalTrabajo)}</span></div>
                             </div>
                             <div className="rbox">
-                                <div><div className="rl">Total calculado</div><div className="rv">{fmt(totalTrabajo)}</div><div className="rf">{cantidad || 0} × {fmt(parseFloat(valorUnitario || 0))} = {fmt(totalTrabajo)}</div></div>
+                                <div><div className="rl">Total calculado</div><div className="rv">{fmt(totalTrabajo)}</div><div className="rf">{cantidadEfectiva || 0} × {fmt(parseFloat(valorUnitario || 0))} = {fmt(totalTrabajo)}</div></div>
                                 <div style={{ textAlign: 'right' }}><div style={{ color: '#6b7a8d', fontSize: '11px' }}>Se agrega a</div><div style={{ color: '#f5a623', fontSize: '12px', fontWeight: '700', display:'flex', alignItems:'center', justifyContent:'flex-end', gap:'4px' }}><TrendingUp size={13} /> Ingresos + Horómetro</div></div>
                             </div>
                             <button className="bp" style={{ width: '100%', justifyContent: 'center', padding: '12px' }} onClick={registrarTrabajo}>
                                 <Check size={14} style={{marginRight:'6px',verticalAlign:'middle'}} /> Confirmar y Guardar
                             </button>
                         </div>
-                        <div className="tbl">
-                            <div className="th"><strong>Historial de trabajos</strong></div>
-                            <div className="tr hdr"><span>Fecha</span><span>Tipo</span><span>Cantidad</span><span>Total</span><span>Acc.</span></div>
-                            {ingresos.map(i => (
+                        <div className="tbl tbl-r">
+                            <div className="th"><strong>Trabajos en este periodo</strong></div>
+                            <div className="tr hdr">
+                                <ThIng campo="fecha">Fecha</ThIng>
+                                <ThIng campo="tipoTrabajo">Tipo</ThIng>
+                                <ThIng campo="cantidad">Cantidad</ThIng>
+                                <ThIng campo="total">Total</ThIng>
+                                <span>Acc.</span>
+                            </div>
+                            {pagIngs.paginados.map(i => (
                                 <div className="tr" key={i.id}>
                                     <span>{i.fecha}</span>
                                     <span><span className="b hrs">{i.tipoTrabajo}</span></span>
@@ -407,66 +901,206 @@ function DetalleMaquina({ maquina, onVolver, onEditar, onActualizar }) {
                                     <span><button className="icon-btn" onClick={() => eliminarIngreso(i.id)}><Trash2 size={14} /></button></span>
                                 </div>
                             ))}
-                            {ingresos.length === 0 && <p className="vacio">Sin registros</p>}
+                            {ingOrdenados.length === 0 && <p className="vacio">Sin registros en este periodo</p>}
+                            <Paginacion pagina={pagIngs.pagina} total={pagIngs.total} ir={pagIngs.ir} totalItems={ingOrdenados.length} porPagina={20} />
                         </div>
                     </>
                 )}
 
                 {/* TAB 2 — INGRESOS */}
                 {tab === 2 && (
-                    <div className="tbl">
-                        <div className="th"><strong style={{display:'flex',alignItems:'center',gap:'5px'}}><TrendingUp size={14} /> Ingresos — {maq.nombre}</strong></div>
-                        <div className="tr hdr"><span>Fecha</span><span className="w2">Descripción</span><span>Tipo</span><span>Total</span><span>Acc.</span></div>
-                        {ingresos.map(i => (
-                            <div className="tr" key={i.id}>
-                                <span>{i.fecha}</span><span className="w2">{i.descripcion}</span>
-                                <span><span className="b hrs">{i.tipoTrabajo}</span></span>
-                                <span className="pos">{fmt(i.total)}</span>
-                                <span><button className="icon-btn" onClick={() => eliminarIngreso(i.id)}>🗑️</button></span>
+                    <>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '10px', background: '#eef4ff', border: '1px solid #2980b9', borderRadius: '10px', padding: '10px 16px', marginBottom: '14px', flexWrap: 'wrap' }}>
+                            <Clock size={16} color="#2980b9" />
+                            <span style={{ fontSize: '12px', color: '#1a2d42', fontWeight: 600 }}>Horas trabajadas desde</span>
+                            <input type="date" className="fi" style={{ margin: 0, width: 'auto', padding: '4px 10px', fontSize: '12px' }}
+                                value={fechaDesdeHoras} onChange={e => setFechaDesdeHoras(e.target.value)} />
+                            {fechaDesdeHoras && (
+                                <span style={{ marginLeft: 'auto', fontSize: '15px', fontWeight: 800, color: '#2980b9', fontFamily: "'Barlow Condensed', sans-serif" }}>
+                                    {horasDesdeFecha.toLocaleString('es-CO')} hrs <span style={{ fontSize: '11px', fontWeight: 400, color: '#6b7a8d' }}>({ingHorasDesde.length} registros)</span>
+                                </span>
+                            )}
+                        </div>
+                        <FiltroRango rangoFiltro={rangoFiltro} setRangoFiltro={setRangoFiltro}
+                            fechaDesde={fechaDesdeMaq} setFechaDesde={setFechaDesdeMaq}
+                            fechaHasta={fechaHastaMaq} setFechaHasta={setFechaHastaMaq} />
+                        <div className="tbl tbl-r">
+                            <div className="th">
+                                <strong style={{display:'flex',alignItems:'center',gap:'5px'}}><TrendingUp size={14} /> Ingresos — {rangoFiltro === 'periodo' ? (faenaActiva ? faenaActiva.nombreObra : 'sin periodo') : `total ${fmt(totalIngF)}`}</strong>
+                                <div className="th-s"><Search size={14} /><input type="text" placeholder="Buscar..." value={buscarIng} onChange={e => setBuscarIng(e.target.value)} /></div>
                             </div>
-                        ))}
-                        {ingresos.length === 0 && <p className="vacio">Sin ingresos para esta máquina</p>}
-                    </div>
+                            <div className="tr hdr">
+                                <ThIngF campo="fecha">Fecha</ThIngF>
+                                <ThIngF campo="descripcion" className="w2">Descripción</ThIngF>
+                                <ThIngF campo="tipoTrabajo">Tipo</ThIngF>
+                                <ThIngF campo="cantidad">Horas/Cant.</ThIngF>
+                                <ThIngF campo="total">Total</ThIngF>
+                                <span>Acc.</span>
+                            </div>
+                            {pagIngsF.paginados.map(i => (
+                                <div className="tr" key={i.id}>
+                                    <span>{i.fecha}</span><span className="w2">{i.descripcion}</span>
+                                    <span><span className="b hrs">{i.tipoTrabajo}</span></span>
+                                    <span>
+                                        {i.cantidad}{i.tipoTrabajo === 'Horas' ? ' hrs' : ''}
+                                        {i.tipoTrabajo === 'Horas' && i.horometroInicio != null && i.horometroFin != null && (
+                                            <span style={{ display: 'block', fontSize: '10px', color: '#9aa5b4', fontWeight: 400 }}>
+                                                {i.horometroInicio.toLocaleString('es-CO')} → {i.horometroFin.toLocaleString('es-CO')}
+                                            </span>
+                                        )}
+                                    </span>
+                                    <span className="pos">{fmt(i.total)}</span>
+                                    <span><button className="icon-btn" onClick={() => eliminarIngreso(i.id)}><Trash2 size={14} /></button></span>
+                                </div>
+                            ))}
+                            {ingOrdenadosF.length === 0 && <p className="vacio">Sin ingresos en este rango</p>}
+                            <Paginacion pagina={pagIngsF.pagina} total={pagIngsF.total} ir={pagIngsF.ir} totalItems={ingOrdenadosF.length} porPagina={20} />
+                        </div>
+                    </>
                 )}
 
                 {/* TAB 3 — GASTOS */}
                 {tab === 3 && (
                     <>
                         <div className="fc">
-                            <h3 style={{display:'flex',alignItems:'center',gap:'8px'}}><TrendingDown size={18} /> Registrar gasto</h3>
-                            <p className="fd">El gasto queda asociado a {maq.nombre}</p>
+                            <h3 style={{display:'flex',alignItems:'center',justifyContent:'space-between',gap:'8px'}}>
+                                <span style={{display:'flex',alignItems:'center',gap:'8px'}}><TrendingDown size={18} /> {editandoGastoId ? 'Editar gasto' : 'Registrar gasto'}</span>
+                                <label style={{cursor: cargandoIA ? 'wait' : 'pointer'}}>
+                                    <span className={`bs${cargandoIA ? ' disabled' : ''}`} style={{display:'inline-flex',alignItems:'center',gap:'6px',padding:'6px 12px',fontSize:'12px',pointerEvents: cargandoIA ? 'none' : 'auto', background: cargandoIA ? '#f0f4f8' : undefined}}>
+                                        {cargandoIA
+                                            ? <><Loader size={12} style={{animation:'spin 1s linear infinite'}} /> Leyendo...</>
+                                            : <><Sparkles size={12} color="#8e44ad" /> Leer con IA</>}
+                                    </span>
+                                    <input type="file" accept="image/*,application/pdf" style={{display:'none'}} onChange={leerConIA} disabled={cargandoIA} />
+                                </label>
+                            </h3>
                             <div className="fg2">
                                 <div><label className="fl">Descripción *</label><input className="fi" value={gastoForm.descripcion} onChange={e => setGastoForm({ ...gastoForm, descripcion: e.target.value })} placeholder="Ej: Cambio de manguera" /></div>
                                 <div>
                                     <label className="fl">Categoría</label>
-                                    <select className="fsel" value={gastoForm.categoria} onChange={e => setGastoForm({ ...gastoForm, categoria: e.target.value })}>
-                                        <option>Reparación</option><option>Repuestos</option><option>Lubricantes</option><option>Combustible</option><option>Otros</option>
-                                    </select>
+                                    <input className="fi" list="categorias-gasto" value={gastoForm.categoria}
+                                        onChange={e => setGastoForm({ ...gastoForm, categoria: e.target.value })}
+                                        placeholder="Ej: Reparación, o escribe una nueva" />
+                                    <datalist id="categorias-gasto">
+                                        {categoriasGasto.map(c => <option key={c} value={c} />)}
+                                    </datalist>
                                 </div>
                             </div>
                             <div className="fg2">
-                                <div><label className="fl">Monto ($) *</label><input className="fi" type="number" value={gastoForm.monto} onChange={e => setGastoForm({ ...gastoForm, monto: e.target.value })} placeholder="Ej: 250000" /></div>
+                                <div><label className="fl">Monto ($) *</label><MoneyInput className="fi" value={gastoForm.monto} onChange={e => setGastoForm({ ...gastoForm, monto: e.target.value })} placeholder="Ej: 250.000" /></div>
                                 <div><label className="fl">Fecha</label><input className="fi" type="date" value={gastoForm.fecha} onChange={e => setGastoForm({ ...gastoForm, fecha: e.target.value })} /></div>
                             </div>
-                            <button className="bp" style={{ width: '100%', justifyContent: 'center', padding: '12px' }} onClick={() => {
-                                if (!gastoForm.descripcion || !gastoForm.monto) return toast('Completa descripción y monto', 'e');
-                                createGasto({ ...gastoForm, maquinaNombre: maq.nombre, monto: parseFloat(gastoForm.monto) })
-                                    .then(() => { cargarDatos(); setGastoForm({ descripcion: '', monto: '', categoria: 'Reparación', fecha: new Date().toISOString().split('T')[0] }); toast('Gasto registrado'); })
-                                    .catch(console.error);
-                            }}>✅ Registrar Gasto</button>
+                            <div>
+                                <label className="fl">Factura (PDF)</label>
+                                {editandoGastoId && facturasIds.has(String(editandoGastoId)) && !gastoFactura ? (
+                                    <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
+                                        <div className="fi" style={{ display: 'flex', alignItems: 'center', gap: '8px', flex: 1 }}>
+                                            <FileText size={14} style={{ color: '#e74c3c', flexShrink: 0 }} />
+                                            <span style={{ fontSize: '13px', flex: 1 }}>Factura adjunta</span>
+                                            <button type="button" className="icon-btn" title="Ver factura" onClick={() => abrirFactura(editandoGastoId)}>
+                                                <FileText size={13} style={{ color: '#e74c3c' }} />
+                                            </button>
+                                        </div>
+                                        <label className="bs" style={{ cursor: 'pointer', padding: '6px 10px', fontSize: '12px', display: 'inline-flex', alignItems: 'center', gap: '4px', whiteSpace: 'nowrap' }}>
+                                            <Paperclip size={13} /> Cambiar
+                                            <input type="file" accept="application/pdf" style={{ display: 'none' }} onChange={e => setGastoFactura(e.target.files[0] || null)} />
+                                        </label>
+                                        <button className="bs" style={{ padding: '6px 10px', fontSize: '12px', color: '#e74c3c', whiteSpace: 'nowrap' }}
+                                            onClick={async () => { await eliminarFactura(editandoGastoId).catch(() => {}); setFacturasIds(prev => { const s = new Set(prev); s.delete(String(editandoGastoId)); return s; }); }}>
+                                            × Quitar
+                                        </button>
+                                    </div>
+                                ) : (
+                                    <label className="fi" style={{ cursor: 'pointer', display: 'flex', alignItems: 'center', gap: '8px' }}>
+                                        <Paperclip size={14} style={{ color: gastoFactura ? '#2980b9' : '#9aa5b4', flexShrink: 0 }} />
+                                        <span style={{ color: gastoFactura ? '#1a1a2e' : '#9aa5b4', fontSize: '13px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', flex: 1 }}>
+                                            {gastoFactura ? gastoFactura.name : 'Adjuntar factura (opcional)'}
+                                        </span>
+                                        {gastoFactura && (
+                                            <span style={{ color: '#e74c3c', fontSize: '18px', lineHeight: 1, flexShrink: 0 }}
+                                                onClick={e => { e.preventDefault(); setGastoFactura(null); }}>×</span>
+                                        )}
+                                        <input type="file" accept="application/pdf" style={{ display: 'none' }} onChange={e => setGastoFactura(e.target.files[0] || null)} />
+                                    </label>
+                                )}
+                            </div>
+                            <div style={{ display: 'flex', gap: '10px' }}>
+                                <button className="bp" style={{ flex: 1, justifyContent: 'center', padding: '12px' }} onClick={async () => {
+                                    if (!gastoForm.descripcion || !gastoForm.monto) return toast('Completa descripción y monto', 'e');
+                                    if (editandoGastoId) {
+                                        const gastoActualizado = { ...gastoForm, id: editandoGastoId, maquinaNombre: maq.nombre, monto: parseFloat(gastoForm.monto) };
+                                        setGastos(prev => prev.map(g => g.id === editandoGastoId ? gastoActualizado : g));
+                                        cancelarEditar(); toast('Gasto actualizado');
+                                        updateGasto(editandoGastoId, gastoActualizado).catch(() => { refreshGastos(); toast('Error al guardar', 'e'); });
+                                        if (gastoFactura) guardarFactura(editandoGastoId, gastoFactura).then(() => setFacturasIds(prev => new Set([...prev, String(editandoGastoId)]))).catch(console.error);
+                                    } else {
+                                        const tempId = `tmp_${Date.now()}`;
+                                        const gastoOptimista = { ...gastoForm, id: tempId, maquinaNombre: maq.nombre, monto: parseFloat(gastoForm.monto), faenaId: faenaActiva?.id ?? null };
+                                        setGastos(prev => [...prev, gastoOptimista]);
+                                        const facturaCapturada = gastoFactura;
+                                        setGastoForm(GASTO_VACIO); setGastoFactura(null); toast('Gasto registrado');
+                                        createGasto({ ...gastoForm, maquinaNombre: maq.nombre, monto: parseFloat(gastoForm.monto) }).then(res => {
+                                            if (res?.data) setGastos(prev => prev.map(g => g.id === tempId ? res.data : g));
+                                            if (facturaCapturada && res?.data?.id) guardarFactura(res.data.id, facturaCapturada).then(() => setFacturasIds(prev => new Set([...prev, String(res.data.id)]))).catch(console.error);
+                                        }).catch(() => { setGastos(prev => prev.filter(g => g.id !== tempId)); toast('Error al guardar', 'e'); });
+                                    }
+                                }}>
+                                    <Check size={14} style={{marginRight:'6px',verticalAlign:'middle'}} />
+                                    {editandoGastoId ? 'Guardar cambios' : 'Registrar Gasto'}
+                                </button>
+                                {editandoGastoId && <button className="bs" onClick={cancelarEditar}>Cancelar</button>}
+                            </div>
                         </div>
-                        <div className="tbl">
-                            <div className="th"><strong style={{display:'flex',alignItems:'center',gap:'5px'}}><TrendingDown size={14} /> Gastos — {maq.nombre}</strong></div>
-                            <div className="tr hdr"><span>Fecha</span><span className="w2">Descripción</span><span>Categoría</span><span>Total</span><span>Acc.</span></div>
-                            {gastos.map(g => (
+                        <FiltroRango rangoFiltro={rangoFiltro} setRangoFiltro={setRangoFiltro}
+                            fechaDesde={fechaDesdeMaq} setFechaDesde={setFechaDesdeMaq}
+                            fechaHasta={fechaHastaMaq} setFechaHasta={setFechaHastaMaq} />
+                        <div className="tbl tbl-r">
+                            <div className="th">
+                                <strong style={{display:'flex',alignItems:'center',gap:'5px'}}><TrendingDown size={14} /> Gastos — {rangoFiltro === 'periodo' ? (faenaActiva ? faenaActiva.nombreObra : 'sin periodo') : `total ${fmt(totalGasF)}`}</strong>
+                                <div className="th-s"><Search size={14} /><input type="text" placeholder="Buscar..." value={buscarGas} onChange={e => setBuscarGas(e.target.value)} /></div>
+                            </div>
+                            <div className="tr hdr">
+                                <ThGasF campo="fecha">Fecha</ThGasF>
+                                <ThGasF campo="descripcion" className="w2">Descripción</ThGasF>
+                                <ThGasF campo="categoria">Categoría</ThGasF>
+                                <ThGasF campo="monto">Total</ThGasF>
+                                <span>Acc.</span>
+                            </div>
+                            {pagGasF.paginados.map(g => (
                                 <div className="tr" key={g.id}>
                                     <span>{g.fecha}</span><span className="w2">{g.descripcion}</span>
                                     <span>{g.categoria}</span>
                                     <span className="neg">{fmt(g.monto)}</span>
-                                    <span><button className="icon-btn" onClick={() => eliminarGasto(g.id)}><Trash2 size={14} /></button></span>
+                                    <span style={{ display: 'flex', gap: '4px', alignItems: 'center' }}>
+                                        {facturasIds.has(String(g.id)) && (
+                                            <button className="icon-btn" title="Ver factura" onClick={() => abrirFactura(g.id)}>
+                                                <FileText size={14} style={{ color: '#e74c3c' }} />
+                                            </button>
+                                        )}
+                                        <label className="icon-btn" style={{ cursor: 'pointer', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
+                                            <Paperclip size={14} style={{ color: facturasIds.has(String(g.id)) ? '#e67e22' : '#9aa5b4' }} />
+                                            <input type="file" accept="application/pdf" style={{ display: 'none' }}
+                                                onChange={async e => {
+                                                    if (e.target.files[0]) {
+                                                        await guardarFactura(g.id, e.target.files[0]).catch(console.error);
+                                                        setFacturasIds(prev => new Set([...prev, String(g.id)]));
+                                                        toast('Factura actualizada');
+                                                    }
+                                                }} />
+                                        </label>
+                                        {facturasIds.has(String(g.id)) && (
+                                            <button className="icon-btn" onClick={async () => {
+                                                await eliminarFactura(g.id).catch(() => {});
+                                                setFacturasIds(prev => { const s = new Set(prev); s.delete(String(g.id)); return s; });
+                                            }}><X size={14} style={{ color: '#9aa5b4' }} /></button>
+                                        )}
+                                        <button className="icon-btn" onClick={() => editarGasto(g)}><Pencil size={14} /></button>
+                                        <button className="icon-btn" onClick={() => eliminarGasto(g.id)}><Trash2 size={14} /></button>
+                                    </span>
                                 </div>
                             ))}
-                            {gastos.length === 0 && <p className="vacio">Sin gastos para esta máquina</p>}
+                            {gasOrdenadosF.length === 0 && <p className="vacio">Sin gastos en este rango</p>}
+                            <Paginacion pagina={pagGasF.pagina} total={pagGasF.total} ir={pagGasF.ir} totalItems={gasOrdenadosF.length} porPagina={20} />
                         </div>
                     </>
                 )}
@@ -479,7 +1113,7 @@ function DetalleMaquina({ maquina, onVolver, onEditar, onActualizar }) {
                             <p className="fd">El gasto se crea automáticamente en Finanzas</p>
                             <div className="fg3">
                                 <div><label className="fl">Galones</label><input className="fi" type="number" value={galones} onChange={e => setGalones(e.target.value)} placeholder="Ej: 50" /></div>
-                                <div><label className="fl">Precio/galón ($)</label><input className="fi" type="number" value={precioPorGalon} onChange={e => setPrecioPorGalon(e.target.value)} placeholder="Ej: 12500" /></div>
+                                <div><label className="fl">Precio/galón ($)</label><MoneyInput className="fi" value={precioPorGalon} onChange={e => setPrecioPorGalon(e.target.value)} placeholder="Ej: 12.500" /></div>
                                 <div><label className="fl">Horómetro al cargar</label><input className="fi" type="number" value={horoComb} onChange={e => setHoroComb(e.target.value)} /></div>
                             </div>
                             <div className="fg2">
@@ -493,25 +1127,369 @@ function DetalleMaquina({ maquina, onVolver, onEditar, onActualizar }) {
                                 <Fuel size={14} style={{marginRight:'6px',verticalAlign:'middle'}} /> Registrar Carga
                             </button>
                         </div>
-                        <div className="tbl">
-                            <div className="th"><strong>Cargas — {maq.nombre}</strong></div>
-                            <div className="tr hdr"><span>Fecha</span><span>Galones</span><span>$/Galón</span><span>Horómetro</span><span>Total</span><span>Acc.</span></div>
-                            {combustibles.map(c => (
+                        <FiltroRango rangoFiltro={rangoFiltro} setRangoFiltro={setRangoFiltro}
+                            fechaDesde={fechaDesdeMaq} setFechaDesde={setFechaDesdeMaq}
+                            fechaHasta={fechaHastaMaq} setFechaHasta={setFechaHastaMaq} />
+                        <div className="tbl tbl-r">
+                            <div className="th">
+                                <strong>Combustible — {rangoFiltro === 'periodo' ? (faenaActiva ? faenaActiva.nombreObra : 'sin periodo') : `total ${fmt(totalCombF)}`}</strong>
+                                <div className="th-s"><Search size={14} /><input type="text" placeholder="Buscar..." value={buscarComb} onChange={e => setBuscarComb(e.target.value)} /></div>
+                            </div>
+                            <div className="tr hdr">
+                                <ThCombF campo="fecha">Fecha</ThCombF>
+                                <ThCombF campo="galones">Galones</ThCombF>
+                                <ThCombF campo="precioPorGalon">$/Galón</ThCombF>
+                                <span>Horómetro</span>
+                                <ThCombF campo="total">Total</ThCombF>
+                                <span>Acc.</span>
+                            </div>
+                            {pagCombF.paginados.map(c => (
                                 <div className="tr" key={c.id}>
                                     <span>{c.fecha}</span><span>{c.galones} gal</span>
                                     <span>{fmt(c.precioPorGalon)}</span>
-                                    <span>{c.horometro}</span>
+                                    <span>{c.horometro || '—'}</span>
                                     <span className="neg">{fmt(c.total)}</span>
                                     <span><button className="icon-btn" onClick={() => eliminarComb(c.id)}><Trash2 size={14} /></button></span>
                                 </div>
                             ))}
-                            {combustibles.length === 0 && <p className="vacio">Sin cargas registradas</p>}
+                            {combOrdenadosF.length === 0 && <p className="vacio">Sin cargas en este rango</p>}
+                            <Paginacion pagina={pagCombF.pagina} total={pagCombF.total} ir={pagCombF.ir} totalItems={combOrdenadosF.length} porPagina={20} />
                         </div>
                     </>
                 )}
 
+                {/* TAB 5 — FAENA */}
+                {tab === 5 && (
+                    <div>
+                        {faenaActiva ? (
+                            <>
+                                {/* Faena activa: info + resumen + cerrar */}
+                                <div style={{ background: '#fff8e7', border: '1px solid #f5a623', borderRadius: '10px', padding: '16px', marginBottom: '14px' }}>
+                                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', flexWrap: 'wrap', gap: '10px' }}>
+                                        <div>
+                                            <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                                                <span style={{ width: '9px', height: '9px', borderRadius: '50%', background: '#27ae60', display: 'inline-block' }}></span>
+                                                <strong style={{ fontSize: '15px' }}>{faenaActiva.nombreObra}</strong>
+                                            </div>
+                                            <div style={{ fontSize: '12px', color: '#6b7a8d', marginTop: '6px', display: 'flex', gap: '14px', flexWrap: 'wrap' }}>
+                                                {faenaActiva.cliente && <span>Cliente: {faenaActiva.cliente}</span>}
+                                                <span style={{ display: 'inline-flex', alignItems: 'center', gap: '4px' }}>
+                                                    <Calendar size={11} /> Inicio: {faenaActiva.fechaInicio}
+                                                </span>
+                                            </div>
+                                            {faenaActiva.nota && <p style={{ fontSize: '12px', color: '#6b7a8d', marginTop: '4px' }}>{faenaActiva.nota}</p>}
+                                        </div>
+                                        <span className="b ok">En campo</span>
+                                    </div>
+
+                                    {/* Resumen en tiempo real */}
+                                    <div className="g4" style={{ marginTop: '14px' }}>
+                                        <div style={{ background: '#f0faf4', border: '1px solid #a8d5b5', borderRadius: '8px', padding: '10px 14px' }}>
+                                            <div style={{ fontSize: '11px', color: '#27ae60', fontWeight: '700' }}>Ingresos</div>
+                                            <div style={{ fontSize: '20px', fontWeight: '800', fontFamily: "'Barlow Condensed', sans-serif", color: '#27ae60' }}>{fmt(totalIngresos)}</div>
+                                        </div>
+                                        <div style={{ background: '#fdf3f3', border: '1px solid #f5c6c6', borderRadius: '8px', padding: '10px 14px' }}>
+                                            <div style={{ fontSize: '11px', color: '#e74c3c', fontWeight: '700' }}>Gastos</div>
+                                            <div style={{ fontSize: '20px', fontWeight: '800', fontFamily: "'Barlow Condensed', sans-serif", color: '#e74c3c' }}>{fmt(totalGastos)}</div>
+                                        </div>
+                                        <div style={{ background: '#f0f4f8', border: '1px solid #c8d6e5', borderRadius: '8px', padding: '10px 14px' }}>
+                                            <div style={{ fontSize: '11px', color: '#2980b9', fontWeight: '700' }}>Horas</div>
+                                            <div style={{ fontSize: '20px', fontWeight: '800', fontFamily: "'Barlow Condensed', sans-serif", color: '#2980b9' }}>{horasFaena}</div>
+                                        </div>
+                                        <div style={{ background: '#fffbf0', border: '1px solid #f5e0a0', borderRadius: '8px', padding: '10px 14px' }}>
+                                            <div style={{ fontSize: '11px', color: '#e67e22', fontWeight: '700' }}>Utilidad</div>
+                                            <div style={{ fontSize: '20px', fontWeight: '800', fontFamily: "'Barlow Condensed', sans-serif", color: totalIngresos - totalGastos >= 0 ? '#27ae60' : '#e74c3c' }}>{fmt(totalIngresos - totalGastos)}</div>
+                                        </div>
+                                    </div>
+                                </div>
+
+                                <div className="ale" style={{ background: '#fdf3f3', borderColor: '#e74c3c' }}>
+                                    <StopCircle size={18} color="#e74c3c" />
+                                    <div>
+                                        <p>Rendir cuentas — cerrar periodo</p>
+                                        <span className="ale-desc">Al confirmar, se archivará el resumen financiero y los registros de esta máquina volverán a cero. El periodo quedará guardado en el módulo <strong>Periodos</strong>.</span>
+                                    </div>
+                                </div>
+                                <button className="bp" style={{ background: '#c0392b', width: '100%', justifyContent: 'center', padding: '13px', marginTop: '10px' }}
+                                    onClick={handleCerrarFaena}>
+                                    <StopCircle size={15} style={{ marginRight: '7px', verticalAlign: 'middle' }} />
+                                    Rendir cuentas / Cerrar periodo
+                                </button>
+                            </>
+                        ) : (
+                            <>
+                                <div className="ale" style={{ background: '#e8f0fe', borderColor: '#2980b9' }}>
+                                    <Briefcase size={18} color="#2980b9" />
+                                    <div>
+                                        <p>No hay periodo activo para {maq.nombre}</p>
+                                        <span className="ale-desc">Cuando la máquina salga a trabajar, abre un periodo. Todos los ingresos, gastos y horas quedarán registrados en ese periodo hasta que se rindan cuentas.</span>
+                                    </div>
+                                </div>
+
+                                {!mostrarFormFaena ? (
+                                    <button className="bp" style={{ width: '100%', justifyContent: 'center', padding: '13px', marginTop: '10px' }}
+                                        onClick={() => setMostrarFormFaena(true)}>
+                                        <Plus size={15} style={{ marginRight: '7px', verticalAlign: 'middle' }} />
+                                        Abrir nuevo periodo
+                                    </button>
+                                ) : (
+                                    <div className="fc" style={{ marginTop: '10px' }}>
+                                        <h3 style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                                            <Briefcase size={18} /> Abrir periodo para {maq.nombre}
+                                        </h3>
+                                        <div className="fg2">
+                                            <div>
+                                                <label className="fl">Nombre de la obra *</label>
+                                                <input className="fi" value={formFaena.nombreObra}
+                                                    onChange={e => setFormFaena({ ...formFaena, nombreObra: e.target.value })}
+                                                    placeholder="Ej: Carretera Vía Caucasia" />
+                                            </div>
+                                            <div>
+                                                <label className="fl">Cliente</label>
+                                                <input className="fi" value={formFaena.cliente}
+                                                    onChange={e => setFormFaena({ ...formFaena, cliente: e.target.value })}
+                                                    placeholder="Ej: Municipio de..." />
+                                            </div>
+                                        </div>
+                                        <div className="fg2">
+                                            <div>
+                                                <label className="fl">Fecha inicio</label>
+                                                <input className="fi" type="date" value={formFaena.fechaInicio}
+                                                    onChange={e => setFormFaena({ ...formFaena, fechaInicio: e.target.value })} />
+                                            </div>
+                                            <div>
+                                                <label className="fl">Nota (opcional)</label>
+                                                <input className="fi" value={formFaena.nota}
+                                                    onChange={e => setFormFaena({ ...formFaena, nota: e.target.value })}
+                                                    placeholder="Observaciones" />
+                                            </div>
+                                        </div>
+                                        <div style={{ display: 'flex', gap: '10px' }}>
+                                            <button className="bp" onClick={abrirFaena}>
+                                                <Check size={14} style={{ marginRight: '5px', verticalAlign: 'middle' }} /> Abrir periodo
+                                            </button>
+                                            <button className="bs" onClick={() => setMostrarFormFaena(false)}>Cancelar</button>
+                                        </div>
+                                    </div>
+                                )}
+                            </>
+                        )}
+                    </div>
+                )}
+
+                {/* TAB 6 — SOCIOS */}
+                {tab === 6 && (
+                    <div>
+                        <div className="fc">
+                            <h3 style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                                <Users size={18} /> Socios — {maq.nombre}
+                            </h3>
+                            <p className="fd">Define los socios y sus porcentajes. La suma debe llegar a 100%.</p>
+                            <div className="fg2">
+                                <div>
+                                    <label className="fl">Nombre del socio</label>
+                                    <input className="fi" value={nuevoSocio.nombre}
+                                        onChange={e => setNuevoSocio({ ...nuevoSocio, nombre: e.target.value })}
+                                        placeholder="Ej: Juan Pérez"
+                                        onKeyDown={e => e.key === 'Enter' && agregarSocio()} />
+                                </div>
+                                <div>
+                                    <label className="fl">Porcentaje (%)</label>
+                                    <input className="fi" type="number" min="0.1" max="100" step="0.1"
+                                        value={nuevoSocio.porcentaje}
+                                        onChange={e => setNuevoSocio({ ...nuevoSocio, porcentaje: e.target.value })}
+                                        placeholder="Ej: 40"
+                                        onKeyDown={e => e.key === 'Enter' && agregarSocio()} />
+                                </div>
+                            </div>
+                            <button className="bp" style={{ alignSelf: 'flex-start' }} onClick={agregarSocio}>
+                                <Plus size={14} style={{ marginRight: '6px', verticalAlign: 'middle' }} />
+                                Agregar socio
+                            </button>
+                        </div>
+
+                        {socios.length > 0 && (
+                            <div className="tbl" style={{ marginTop: '14px' }}>
+                                <div className="th">
+                                    <strong style={{ display: 'flex', alignItems: 'center', gap: '5px' }}>
+                                        <Users size={14} /> Socios — {sumaPct % 1 === 0 ? sumaPct : sumaPct.toFixed(1)}% asignado
+                                    </strong>
+                                    {Math.abs(sumaPct - 100) > 0.01 && (
+                                        <span style={{ fontSize: '11px', color: sumaPct > 100 ? '#e74c3c' : '#e67e22', fontWeight: '600' }}>
+                                            {sumaPct > 100
+                                                ? `Excede en ${(sumaPct - 100).toFixed(1)}%`
+                                                : `Falta ${(100 - sumaPct).toFixed(1)}% para 100%`}
+                                        </span>
+                                    )}
+                                    {Math.abs(sumaPct - 100) <= 0.01 && (
+                                        <span style={{ fontSize: '11px', color: '#27ae60', fontWeight: '700', background: '#e8f5e9', border: '1px solid #27ae60', borderRadius: '12px', padding: '2px 8px' }}>Completo</span>
+                                    )}
+                                </div>
+                                <div className="tr hdr">
+                                    <span>Socio</span>
+                                    <span>Porcentaje</span>
+                                    <span>Acc.</span>
+                                </div>
+                                {socios.map((s, i) => (
+                                    <div className="tr" key={i}>
+                                        <span style={{ fontWeight: '600' }}>{s.nombre}</span>
+                                        <span>{s.porcentaje % 1 === 0 ? s.porcentaje : s.porcentaje.toFixed(1)}%</span>
+                                        <span>
+                                            <button className="icon-btn" onClick={() => eliminarSocioFn(i)}>
+                                                <Trash2 size={14} />
+                                            </button>
+                                        </span>
+                                    </div>
+                                ))}
+                            </div>
+                        )}
+
+                        {socios.length > 0 && (
+                            <div className="fc" style={{ marginTop: '14px' }}>
+                                <h3>Dividir monto</h3>
+                                <p className="fd">Ingresa el monto total y se calculará automáticamente la parte de cada socio.</p>
+                                <div style={{ maxWidth: '280px' }}>
+                                    <label className="fl">Monto a dividir ($)</label>
+                                    <MoneyInput className="fi" value={montoSocios}
+                                        onChange={e => setMontoSocios(e.target.value)}
+                                        placeholder="Ej: 5.000.000" />
+                                </div>
+                                {Number(montoSocios) > 0 && (
+                                    <div className="tbl" style={{ marginTop: '12px' }}>
+                                        <div className="th">
+                                            <strong>Distribución de {fmt(Number(montoSocios))}</strong>
+                                        </div>
+                                        <div className="tr hdr">
+                                            <span>Socio</span>
+                                            <span>%</span>
+                                            <span>Le corresponde</span>
+                                        </div>
+                                        {socios.map((s, i) => (
+                                            <div className="tr" key={i}>
+                                                <span style={{ fontWeight: '600' }}>{s.nombre}</span>
+                                                <span>{s.porcentaje % 1 === 0 ? s.porcentaje : s.porcentaje.toFixed(1)}%</span>
+                                                <span style={{ color: '#27ae60', fontWeight: '700' }}>
+                                                    {fmt(Number(montoSocios) * s.porcentaje / 100)}
+                                                </span>
+                                            </div>
+                                        ))}
+                                        {Math.abs(sumaPct - 100) > 0.01 && (
+                                            <div style={{ padding: '8px 14px', fontSize: '11px', color: '#e67e22', background: '#fffbf0', borderTop: '1px solid #f5e0a0' }}>
+                                                Los porcentajes no suman 100% — el total distribuido es {fmt(Number(montoSocios) * sumaPct / 100)}
+                                            </div>
+                                        )}
+                                    </div>
+                                )}
+                            </div>
+                        )}
+
+                        {socios.length === 0 && (
+                            <div className="ale" style={{ background: '#e8f0fe', borderColor: '#2980b9', marginTop: '14px' }}>
+                                <Users size={18} color="#2980b9" />
+                                <div>
+                                    <p>Sin socios registrados</p>
+                                    <span className="ale-desc">Agrega los socios y sus porcentajes para poder dividir cualquier monto entre ellos.</span>
+                                </div>
+                            </div>
+                        )}
+                    </div>
+                )}
+
             </div></div>
         </div>
+
+        {/* Modal Compartir */}
+        {modalCompartir && (
+            <div style={{ position: 'fixed', inset: 0, background: 'rgba(0,0,0,0.5)', display: 'flex', alignItems: 'center', justifyContent: 'center', zIndex: 1000, padding: '16px' }}>
+                <div style={{ background: '#fff', borderRadius: '16px', padding: '24px', width: '100%', maxWidth: '480px', maxHeight: '80vh', overflowY: 'auto' }}>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '16px' }}>
+                        <h3 style={{ margin: 0, display: 'flex', alignItems: 'center', gap: '8px', fontSize: '16px', color: '#1a2d42' }}>
+                            <Share2 size={18} /> Compartir vista de solo lectura
+                        </h3>
+                        <button onClick={() => setModalCompartir(false)} style={{ background: 'none', border: 'none', cursor: 'pointer', color: '#9aa5b4' }}><X size={18} /></button>
+                    </div>
+                    <p style={{ color: '#6b7a8d', fontSize: '13px', marginBottom: '16px' }}>
+                        Genera un enlace que muestra los datos de <strong>{maq.nombre}</strong> en modo solo lectura. Ideal para socios o contadores.
+                    </p>
+
+                    <label className="fl">¿Qué vas a compartir?</label>
+                    <select className="fsel" value={alcanceCompartir} onChange={e => setAlcanceCompartir(e.target.value)}>
+                        <option value="">Toda la máquina (todos los periodos)</option>
+                        {faenasCompartir.map(f => (
+                            <option key={f.id} value={String(f.id)}>
+                                Solo el periodo: {f.nombreObra} {f.estado === 'activa' ? '(en campo)' : '(cerrado)'}
+                            </option>
+                        ))}
+                    </select>
+
+                    <div style={{ display: 'flex', gap: '8px', marginBottom: '20px' }}>
+                        <input
+                            className="fi"
+                            style={{ flex: 1, margin: 0 }}
+                            placeholder="Etiqueta (ej: Para el contador)"
+                            value={nombreEnlace}
+                            onChange={e => setNombreEnlace(e.target.value)}
+                        />
+                        <button className="bp" onClick={crearNuevoEnlace} style={{ whiteSpace: 'nowrap' }}>
+                            <Plus size={14} style={{ marginRight: '4px', verticalAlign: 'middle' }} /> Crear
+                        </button>
+                    </div>
+
+                    {cargandoEnlaces ? (
+                        <p style={{ color: '#9aa5b4', fontSize: '13px', textAlign: 'center' }}>Cargando…</p>
+                    ) : enlaces.length === 0 ? (
+                        <p style={{ color: '#c8d6e5', fontSize: '13px', textAlign: 'center' }}>Sin enlaces activos</p>
+                    ) : (
+                        <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
+                            {enlaces.map(e => (
+                                <div key={e.token} style={{ border: '1px solid #e2e8f0', borderRadius: '10px', padding: '12px 14px' }}>
+                                    <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+                                        <div style={{ flex: 1, minWidth: 0 }}>
+                                            <div style={{ fontWeight: '600', fontSize: '13px', color: '#1a2d42' }}>{e.nombre}</div>
+                                            <div style={{ fontSize: '11px', color: e.faenaId ? '#f5a623' : '#9aa5b4', fontWeight: e.faenaId ? '600' : '400' }}>
+                                                {e.faenaId
+                                                    ? `Periodo: ${faenasCompartir.find(f => f.id === e.faenaId)?.nombreObra || `#${e.faenaId}`}`
+                                                    : 'Toda la máquina'}
+                                            </div>
+                                            <div style={{ fontSize: '11px', color: '#9aa5b4', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                                                {window.location.origin}/?token={e.token}
+                                            </div>
+                                        </div>
+                                        <button className="bs" onClick={() => toggleVistas(e.token)} title="Ver quién lo ha visitado" style={{ padding: '6px 10px' }}>
+                                            <Eye size={13} />
+                                        </button>
+                                        <button className="bs" onClick={() => copiarLink(e.token)} title="Copiar enlace" style={{ padding: '6px 10px' }}>
+                                            <Copy size={13} />
+                                        </button>
+                                        <button onClick={() => revocar(e.token)} title="Revocar" style={{ background: 'none', border: '1px solid #e2e8f0', borderRadius: '8px', padding: '6px 10px', cursor: 'pointer', color: '#e74c3c' }}>
+                                            <Trash size={13} />
+                                        </button>
+                                    </div>
+                                    {vistasAbiertas === e.token && (
+                                        <div style={{ marginTop: '10px', paddingTop: '10px', borderTop: '1px solid #e2e8f0' }}>
+                                            {cargandoVistas && !vistasPorToken[e.token] ? (
+                                                <p style={{ fontSize: '12px', color: '#9aa5b4', margin: 0 }}>Cargando visitas…</p>
+                                            ) : (vistasPorToken[e.token] || []).length === 0 ? (
+                                                <p style={{ fontSize: '12px', color: '#9aa5b4', margin: 0 }}>Nadie ha abierto este enlace todavía.</p>
+                                            ) : (
+                                                <div style={{ display: 'flex', flexDirection: 'column', gap: '6px', maxHeight: '160px', overflowY: 'auto' }}>
+                                                    {vistasPorToken[e.token].map(v => (
+                                                        <div key={v.id} style={{ display: 'flex', justifyContent: 'space-between', fontSize: '12px' }}>
+                                                            <span style={{ color: '#1a2d42', fontWeight: '600' }}>{v.nombreVisitante}</span>
+                                                            <span style={{ color: '#9aa5b4' }}>{new Date(v.fecha).toLocaleString('es-CO', { day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit' })}</span>
+                                                        </div>
+                                                    ))}
+                                                </div>
+                                            )}
+                                        </div>
+                                    )}
+                                </div>
+                            ))}
+                        </div>
+                    )}
+                </div>
+            </div>
+        )}
         </>
     );
 }

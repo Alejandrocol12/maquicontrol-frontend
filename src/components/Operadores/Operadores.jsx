@@ -1,5 +1,6 @@
 import { useState, useEffect } from 'react';
-import { getHoras, getSalarios, getMaquinas, deleteHora, deleteSalario, createOperadorAPI, deleteOperadorAPI, createUsuario, getOperadoresAPI, getPeriodoActivoAPI } from '../../api';
+import { getHoras, getSalarios, getMaquinas, deleteHora, deleteSalario, createOperadorAPI, deleteOperadorAPI, createUsuario, getOperadoresAPI, getPeriodoActivoAPI, getUsuarios } from '../../api';
+import { useSortable } from '../../utils/useSortable';
 import DetalleOperador from './DetalleOperador';
 import { useToast } from '../../utils/toast';
 import { useConfirm } from '../../utils/ConfirmModal';
@@ -33,6 +34,7 @@ function Operadores() {
     const [salarios, setSalarios]     = useState([]);
     const [mostrarForm, setMostrarForm] = useState(false);
     const [form, setForm]               = useState(FORM_VACIO);
+    const [registrando, setRegistrando] = useState(false);
     const [opSel, setOpSel]             = useState(null);
     const [periodosActivos, setPeriodosActivos] = useState({});
 
@@ -70,29 +72,56 @@ function Operadores() {
     useEffect(() => { cargar(); }, []);
 
     const registrar = async () => {
-        if (!form.nombre) return toast('El nombre es obligatorio', 'e');
-        if (form.crearAcceso && !form.email) return toast('El correo es obligatorio para crear acceso', 'e');
+        if (registrando) return;
+
+        const nombre = form.nombre.trim();
+        const email = form.email.trim().toLowerCase();
+        const cedula = form.cedula.trim();
+        const telefono = form.telefono.trim();
+        const observaciones = form.observaciones.trim();
+
+        if (!nombre) return toast('El nombre es obligatorio', 'e');
+        if (form.crearAcceso && !email) return toast('El correo es obligatorio para crear acceso', 'e');
         if (form.crearAcceso && form.password.length < 6) return toast('La clave del operador debe tener al menos 6 caracteres', 'e');
 
         try {
+            setRegistrando(true);
+
+            if (form.crearAcceso) {
+                const { data: usuarios } = await getUsuarios();
+                const correoExiste = (usuarios || []).some((user) => String(user.email || '').toLowerCase() === email);
+                if (correoExiste) {
+                    toast('Ese correo ya tiene una cuenta. Usa otro correo o registra el operador sin acceso.', 'e');
+                    return;
+                }
+            }
+
             const payloadOperador = {
-                nombre: form.nombre,
-                cedula: form.cedula,
-                telefono: form.telefono,
-                email: form.email,
-                observaciones: form.observaciones,
+                nombre,
+                cedula,
+                telefono,
+                email,
+                observaciones,
             };
             const { data: operadorApi } = await createOperadorAPI(payloadOperador);
 
             if (form.crearAcceso) {
-                await createUsuario({
-                    nombre: form.nombre,
-                    empresa: 'MaquiControl Operaciones',
-                    email: form.email,
-                    password: form.password,
-                    rol: 'operador',
-                    operadorId: operadorApi.id,
-                });
+                try {
+                    await createUsuario({
+                        nombre,
+                        empresa: 'MaquiControl Operaciones',
+                        email,
+                        password: form.password,
+                        rol: 'operador',
+                        operadorId: operadorApi.id,
+                    });
+                } catch (accesoErr) {
+                    await cargar();
+                    setMostrarForm(false);
+                    setForm(FORM_VACIO);
+                    toast(`Operador registrado, pero no se pudo crear el acceso: ${accesoErr.response?.data?.error || 'revisa el correo y la clave'}`, 'e');
+                    return;
+                }
             }
 
             cargar();
@@ -101,6 +130,8 @@ function Operadores() {
             toast(form.crearAcceso ? 'Operador y acceso creados' : 'Operador registrado');
         } catch (err) {
             toast(err.response?.data?.error || 'No se pudo registrar el operador', 'e');
+        } finally {
+            setRegistrando(false);
         }
     };
 
@@ -126,7 +157,7 @@ function Operadores() {
     // Enriquecer cada operador con datos de la API
     const ops = operadores.map(op => {
         const maq        = maquinas.find(m => m.operadorNombre === op.nombre);
-        const horasOp    = todasHoras.filter(h => h.operadorNombre === op.nombre);
+        const horasOp    = todasHoras.filter(h =>  (h.operadorNombre || '').toLowerCase() === (op.nombre || '').toLowerCase());
         const totalHoras = horasOp.reduce((a, h) => a + (h.horas || 0), 0);
         const valorHora  = maq?.valorHoraOperador || 0;
 
@@ -138,7 +169,7 @@ function Operadores() {
                     ? Number(h.id) > Number(periodoActivo.desde_hora_id ?? periodoActivo.desdeHoraId)
                     : h.fecha >= (periodoActivo.fecha_inicio ?? periodoActivo.fechaInicio))
                 .reduce((a, h) => a + (h.horas || 0), 0)
-            : totalHoras;
+            : 0;
 
         const salarioBruto  = horasPeriodo * valorHora;
         const anticipos     = periodoActivo?.anticipos || 0;
@@ -153,9 +184,11 @@ function Operadores() {
     });
 
     // Stats globales
-    const totalHorasGlobal = ops.reduce((a, o) => a + o.totalHoras, 0);
+    const totalHorasGlobal = ops.reduce((a, o) => a + o.horasPeriodo, 0);
     const pendientes       = ops.filter(o => o.hayPendiente).length;
     const sinMaquina       = ops.filter(o => !o.maq).length;
+
+    const { sorted: salOrdenados, Th: ThSal } = useSortable(salarios, 'operadorNombre', 'asc');
 
     if (opSel) return <DetalleOperador operador={opSel} onVolver={() => { cargar(); setOpSel(null); }} />;
 
@@ -179,9 +212,9 @@ function Operadores() {
                     </div>
                     <div className="card blue">
                         <span className="ci"><Clock size={22} /></span>
-                        <div className="cl">Horas acumuladas</div>
+                        <div className="cl">Horas periodo actual</div>
                         <div className="cv">{totalHorasGlobal.toLocaleString('es-CO')}</div>
-                        <div className="cs">entre todos los operadores</div>
+                        <div className="cs">suma de periodos activos</div>
                     </div>
                     <div className="card red">
                         <span className="ci"><TrendingDown size={22} /></span>
@@ -250,7 +283,7 @@ function Operadores() {
                             </div>
                         )}
                         <div style={{ display: 'flex', gap: '10px' }}>
-                            <button className="bp" onClick={registrar}><Check size={14} style={{marginRight:'5px',verticalAlign:'middle'}} /> Registrar</button>
+                            <button className="bp" onClick={registrar} disabled={registrando}><Check size={14} style={{marginRight:'5px',verticalAlign:'middle'}} /> {registrando ? 'Registrando...' : 'Registrar'}</button>
                             <button className="bs" onClick={() => setMostrarForm(false)}>Cancelar</button>
                         </div>
                     </div>
@@ -311,15 +344,15 @@ function Operadores() {
                         <div className="tbl">
                             <div className="th"><strong style={{display:'flex',alignItems:'center',gap:'5px'}}><Briefcase size={14} /> Liquidaciones registradas</strong></div>
                             <div className="tr hdr">
-                                <span className="w2">Operador</span>
-                                <span>Máquina</span>
-                                <span>Horas</span>
-                                <span>Bruto</span>
-                                <span>Descuentos</span>
-                                <span>Neto</span>
-                                <span>Estado</span>
+                                <ThSal campo="operadorNombre" className="w2">Operador</ThSal>
+                                <ThSal campo="maquinaNombre">Máquina</ThSal>
+                                <ThSal campo="horasTrabajadas">Horas</ThSal>
+                                <ThSal campo="totalBruto">Bruto</ThSal>
+                                <ThSal campo="descuentos">Descuentos</ThSal>
+                                <ThSal campo="totalNeto">Neto</ThSal>
+                                <ThSal campo="estado">Estado</ThSal>
                             </div>
-                            {salarios.map(s => (
+                            {salOrdenados.map(s => (
                                 <div className="tr" key={s.id}>
                                     <span className="w2">{s.operadorNombre}</span>
                                     <span>{s.maquinaNombre}</span>

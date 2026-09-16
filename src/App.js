@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import VistaCompartida from './components/VistaCompartida/VistaCompartida';
 import Dashboard from './components/Dashboard/Dashboard';
 import Maquinaria from './components/Maquinaria/Maquinaria';
 import Finanzas from './components/Finanzas/Finanzas';
@@ -7,11 +8,14 @@ import PortalOperador from './components/Operadores/PortalOperador';
 import Mantenimientos from './components/Mantenimientos/Mantenimientos';
 import Combustible from './components/Combustible/Combustible';
 import Reportes from './components/Reportes/Reportes';
-import { apiLogin, apiRegister } from './api';
+import Faenas from './components/Faenas/Faenas';
+import Perfil from './components/Perfil/Perfil';
+import Mapa from './components/Mapa/Mapa';
+import TourGuiado from './components/TourGuiado/TourGuiado';
+import { apiLogin, apiRegister, loginPin, recuperarPassword, resetPassword } from './api';
 import { ToastContext, useToastState } from './utils/toast';
 import {
     BarChart2,
-    Tractor,
     DollarSign,
     HardHat,
     Wrench,
@@ -21,11 +25,22 @@ import {
     CheckCircle,
     XCircle,
     Info,
-    ShieldCheck,
     UserPlus,
     ArrowRight,
     KeyRound,
+    ChevronLeft,
+    ChevronRight,
+    Menu,
+    Briefcase,
+    Moon,
+    Sun,
+    WifiOff,
+    Map,
+    Eye,
+    EyeOff,
+    Download,
 } from 'lucide-react';
+import { GiBulldozer } from 'react-icons/gi';
 import './App.css';
 
 const AUTH_USER_KEY = 'mc_auth_user';
@@ -41,177 +56,499 @@ const getStoredSession = () => {
     }
 };
 
-function AuthScreen({ onLogin, onRegister }) {
-    const [vista, setVista] = useState('login');
-    const [loginForm, setLoginForm] = useState({ email: 'dueño@mail.com', password: '123456' });
-    const [registerForm, setRegisterForm] = useState({
-        nombre: '',
-        empresa: '',
-        email: '',
-        password: '',
-        confirmPassword: '',
+function OfflinePage({ onReintentar }) {
+    return (
+        <div className="offline-shell">
+            <div className="offline-anim">
+                <div className="offline-road" />
+                <div className="offline-dozer">
+                    <GiBulldozer size={52} color="#f5a623" />
+                </div>
+            </div>
+            <div className="offline-brand">
+                <span style={{ color: '#f5a623' }}>Maqui</span><span style={{ color: '#fff' }}>Control</span>
+            </div>
+            <h2 className="offline-title">Sin conexión</h2>
+            <p className="offline-sub">No se pudo conectar con el servidor.<br />Verifica tu internet e intenta de nuevo.</p>
+            <button className="auth-submit" style={{ maxWidth: '220px', marginTop: '24px' }} onClick={onReintentar}>
+                <WifiOff size={15} /> Reintentar
+            </button>
+        </div>
+    );
+}
+
+function PinKeypad({ onPin, onCancel, email }) {
+    const [digits, setDigits] = useState('');
+    const [error, setError] = useState('');
+    const [cargando, setCargando] = useState(false);
+
+    const presionar = async (d) => {
+        if (cargando) return;
+        const nuevo = digits + d;
+        setDigits(nuevo);
+        setError('');
+        if (nuevo.length === 4) {
+            setCargando(true);
+            const ok = await onPin(email, nuevo);
+            if (!ok) { setError('PIN incorrecto'); setDigits(''); }
+            setCargando(false);
+        }
+    };
+
+    const borrar = () => { setDigits(prev => prev.slice(0, -1)); setError(''); };
+
+    useEffect(() => {
+        const onKey = (e) => {
+            if (e.key >= '0' && e.key <= '9') presionar(e.key);
+            else if (e.key === 'Backspace') borrar();
+        };
+        window.addEventListener('keydown', onKey);
+        return () => window.removeEventListener('keydown', onKey);
     });
 
     return (
+        <div style={{ textAlign: 'center' }}>
+            <div style={{ fontSize: '13px', color: '#9aa5b4', marginBottom: '4px' }}>Bienvenido de nuevo</div>
+            <div style={{ fontSize: '15px', fontWeight: '700', color: '#1a2d42', marginBottom: '20px' }}>{email}</div>
+
+            {/* Indicadores de dígitos */}
+            <div style={{ display: 'flex', justifyContent: 'center', gap: '14px', marginBottom: '28px' }}>
+                {[0,1,2,3].map(i => (
+                    <div key={i} style={{
+                        width: 14, height: 14, borderRadius: '50%',
+                        background: digits.length > i ? '#f5a623' : '#e2e8f0',
+                        border: '2px solid ' + (digits.length > i ? '#f5a623' : '#c8d6e5'),
+                        transition: 'all .15s',
+                    }} />
+                ))}
+            </div>
+
+            {error && <div style={{ color: '#e74c3c', fontSize: '12px', marginBottom: '12px', fontWeight: '600' }}>{error}</div>}
+
+            {/* Teclado numérico */}
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: '10px', maxWidth: '220px', margin: '0 auto' }}>
+                {[1,2,3,4,5,6,7,8,9].map(n => (
+                    <button key={n} onClick={() => presionar(String(n))} disabled={cargando}
+                        style={{ padding: '16px 0', fontSize: '20px', fontWeight: '600', background: '#f8fafc', border: '1px solid #e2e8f0', borderRadius: '10px', cursor: 'pointer', color: '#1a2d42' }}>
+                        {n}
+                    </button>
+                ))}
+                <div /> {/* celda vacía */}
+                <button onClick={() => presionar('0')} disabled={cargando}
+                    style={{ padding: '16px 0', fontSize: '20px', fontWeight: '600', background: '#f8fafc', border: '1px solid #e2e8f0', borderRadius: '10px', cursor: 'pointer', color: '#1a2d42' }}>
+                    0
+                </button>
+                <button onClick={borrar} disabled={cargando || digits.length === 0}
+                    style={{ padding: '16px 0', fontSize: '16px', background: '#f8fafc', border: '1px solid #e2e8f0', borderRadius: '10px', cursor: 'pointer', color: '#6b7a8d' }}>
+                    ⌫
+                </button>
+            </div>
+
+            <button onClick={onCancel}
+                style={{ marginTop: '20px', background: 'none', border: 'none', color: '#9aa5b4', fontSize: '13px', cursor: 'pointer', textDecoration: 'underline' }}>
+                Usar contraseña
+            </button>
+        </div>
+    );
+}
+
+const calcStrength = (p) => {
+    if (!p) return { score: 0, label: '', color: '' };
+    let s = 0;
+    if (p.length >= 6)  s++;
+    if (p.length >= 10) s++;
+    if (/[A-Z]/.test(p)) s++;
+    if (/\d/.test(p))    s++;
+    if (/[!@#$%^&*()_+\-=[\]{};':"\\|,.<>/?]/.test(p)) s++;
+    const map = [
+        { label: '', color: '' },
+        { label: 'Muy débil',  color: '#e74c3c' },
+        { label: 'Débil',      color: '#e67e22' },
+        { label: 'Regular',    color: '#f5a623' },
+        { label: 'Fuerte',     color: '#27ae60' },
+        { label: 'Muy fuerte', color: '#16a085' },
+    ];
+    return { score: s, ...map[Math.min(s, 5)] };
+};
+
+const PassInput = ({ value, onChange, onFocus, placeholder, vis, setVis, error, success }) => (
+    <div style={{ position: 'relative', marginBottom: '2px' }}>
+        <input className="fi" type={vis ? 'text' : 'password'}
+            value={value} onChange={onChange} onFocus={onFocus}
+            placeholder={placeholder}
+            style={{ paddingRight: '40px', borderColor: error ? '#e74c3c' : success ? '#27ae60' : '', marginBottom: 0 }} />
+        <button type="button" onClick={() => setVis(v => !v)}
+            style={{ position: 'absolute', right: '10px', top: '50%', transform: 'translateY(-50%)', background: 'none', border: 'none', cursor: 'pointer', color: '#9aa5b4', display: 'flex', padding: 0 }}>
+            {vis ? <EyeOff size={16} /> : <Eye size={16} />}
+        </button>
+    </div>
+);
+
+function AuthScreen({ onLogin, onRegister, onLoginPin, darkMode, toggleDark }) {
+    const [vista, setVista] = useState('login');
+    const [loginForm, setLoginForm] = useState({ email: '', password: '' });
+    const [registerForm, setRegisterForm] = useState({ nombre: '', empresa: '', email: '', password: '', confirmPassword: '' });
+    const [activeLabel, setActiveLabel] = useState(null);
+    const [animKey, setAnimKey] = useState(0);
+    const [modoPIN, setModoPIN] = useState(false);
+    const [cargando, setCargando] = useState(false);
+    const [passVis, setPassVis] = useState({ login: false, reg: false, reg2: false, rec: false });
+    const [errores, setErrores] = useState({});
+    const [recForm, setRecForm] = useState({ email: '', codigo: '', nueva: '', confirmar: '' });
+    const [recPaso, setRecPaso] = useState(0); // 0=email, 1=código+contraseña
+    const [recCargando, setRecCargando] = useState(false);
+    const [recCountdown, setRecCountdown] = useState(0);
+
+    const pinEmail = localStorage.getItem('mc_pin_email') || '';
+    const hasPIN   = !!pinEmail;
+    const strength = calcStrength(registerForm.password);
+    const passMatch = registerForm.confirmPassword && registerForm.password === registerForm.confirmPassword;
+
+    const focus = (label) => { setActiveLabel(label); setAnimKey(k => k + 1); };
+
+    const handleLogin = async (e) => {
+        e.preventDefault();
+        setCargando(true);
+        await onLogin(loginForm);
+        setCargando(false);
+    };
+
+    const handleRegister = async (e) => {
+        e.preventDefault();
+        const errs = {};
+        if (!registerForm.nombre.trim())   errs.nombre = 'El nombre es obligatorio';
+        if (!registerForm.empresa.trim())  errs.empresa = 'La empresa es obligatoria';
+        if (!registerForm.email.includes('@')) errs.email = 'Correo no válido';
+        if (registerForm.password.length < 6) errs.password = 'Mínimo 6 caracteres';
+        if (registerForm.password !== registerForm.confirmPassword) errs.confirmPassword = 'No coinciden';
+        setErrores(errs);
+        if (Object.keys(errs).length) return;
+        setCargando(true);
+        await onRegister(registerForm);
+        setCargando(false);
+    };
+
+    const cambiarVista = (v) => { setVista(v); setErrores({}); setCargando(false); setRecPaso(0); setRecForm({ email: '', codigo: '', nueva: '', confirmar: '' }); };
+
+    const enviarCodigoRecuperacion = async () => {
+        if (!recForm.email.trim()) return;
+        setRecCargando(true);
+        try {
+            await recuperarPassword({ email: recForm.email.trim() });
+            setRecPaso(1);
+            setRecCountdown(60);
+            const t = setInterval(() => setRecCountdown(c => { if (c <= 1) { clearInterval(t); return 0; } return c - 1; }), 1000);
+        } finally { setRecCargando(false); }
+    };
+
+    const hacerResetPassword = async () => {
+        if (!recForm.codigo.trim()) return;
+        if (recForm.nueva.length < 6) return;
+        if (recForm.nueva !== recForm.confirmar) return;
+        setRecCargando(true);
+        try {
+            await resetPassword({ email: recForm.email.trim(), codigo: recForm.codigo.trim(), nueva: recForm.nueva });
+            cambiarVista('login');
+        } catch (err) {
+            setRecForm(f => ({ ...f, codigo: '' }));
+        } finally { setRecCargando(false); }
+    };
+
+    return (
         <div className="auth-shell">
-            <section className="auth-hero">
-                <div className="auth-brand">Maqui<span>Control</span></div>
-                <div className="auth-kicker">Control operativo para maquinaria pesada</div>
-                <h1>Administra maquinas, costos, personal y reportes desde una sola cabina.</h1>
-                <p>
-
-                </p>
-
-                <div className="auth-feature-list">
-                    <div className="auth-feature">
-                        <ShieldCheck size={18} />
-                        <span>Acceso privado por cuenta</span>
-                    </div>
-                    <div className="auth-feature">
-                        <BarChart2 size={18} />
-                        <span>Vista ejecutiva y financiera centralizada</span>
-                    </div>
-                    <div className="auth-feature">
-                        <Tractor size={18} />
-                        <span>Operacion conectada con maquinaria y operadores</span>
-                    </div>
-                    <div className="auth-feature">
-                        <HardHat size={18} />
-                        <span>Vista separada para administrador y operador</span>
-                    </div>
+            <div className="auth-left">
+                <div>
+                    <div className="auth-brand-big"><span className="am">Maqui</span><span className="ac">Control</span></div>
+                    <p className="auth-tagline">Control total de tu maquinaria pesada</p>
                 </div>
-
-                <div className="auth-demo">
-
+                <div className="auth-features">
+                    {[
+                        [GiBulldozer, 'Máquinas',   'GPS, horómetro y estado en tiempo real'],
+                        [DollarSign, 'Finanzas',   'Ingresos, gastos y combustible por máquina'],
+                        [HardHat,    'Operadores', 'Portal y reporte de horas por WhatsApp'],
+                        [FileText,   'Periodos',   'Liquidaciones y reportes por obra'],
+                        [BarChart2,  'Dashboard',  'Resumen financiero en tiempo real'],
+                    ].map(([Icon, title, desc]) => (
+                        <div className="auth-feat" key={title}>
+                            <Icon size={17} />
+                            <span><span className="auth-feat-t">{title}</span> — {desc}</span>
+                        </div>
+                    ))}
                 </div>
-            </section>
-
-            <section className="auth-panel">
-                <div className="auth-tabs">
-                    <button
-                        className={`auth-tab ${vista === 'login' ? 'active' : ''}`}
-                        onClick={() => setVista('login')}
-                    >
-                        <KeyRound size={15} /> Iniciar sesion
-                    </button>
-                    <button
-                        className={`auth-tab ${vista === 'register' ? 'active' : ''}`}
-                        onClick={() => setVista('register')}
-                    >
-                        <UserPlus size={15} /> Crear cuenta
-                    </button>
+                <div className="auth-anim">
+                    {activeLabel && !modoPIN && (
+                        <div className="auth-dozer-row" key={animKey}>
+                            <GiBulldozer size={34} color="#f5a623" />
+                            <span className="auth-dozer-label">{activeLabel}</span>
+                        </div>
+                    )}
                 </div>
+            </div>
 
-                {vista === 'login' ? (
-                    <form className="auth-card" onSubmit={(e) => { e.preventDefault(); onLogin(loginForm); }}>
-                        <div className="auth-copy">
-                            <h2>Bienvenido de nuevo</h2>
-                            <p>Entra y retoma el control de tu operacion.</p>
+            <div className="auth-right">
+            <button className="dark-toggle-float" onClick={toggleDark} title={darkMode ? 'Modo claro' : 'Modo oscuro'}>
+                {darkMode ? <Sun size={17} /> : <Moon size={17} />}
+            </button>
+            <div className="auth-card-wrap">
+                {modoPIN ? (
+                    <PinKeypad email={pinEmail} onPin={onLoginPin} onCancel={() => setModoPIN(false)} />
+
+                ) : vista === 'login' ? (
+                    <>
+                        <form onSubmit={handleLogin}>
+                            <label className="fl">Correo</label>
+                            <input className="fi" type="email" autoComplete="email"
+                                value={loginForm.email}
+                                onChange={e => setLoginForm({ ...loginForm, email: e.target.value })}
+                                onFocus={() => focus('Correo')}
+                                placeholder="dueno@mail.com" />
+
+                            <label className="fl">Contraseña</label>
+                            <PassInput
+                                value={loginForm.password}
+                                onChange={e => setLoginForm({ ...loginForm, password: e.target.value })}
+                                onFocus={() => focus('Contraseña')}
+                                placeholder="••••••"
+                                vis={passVis.login}
+                                setVis={v => setPassVis(p => ({ ...p, login: v(p.login) }))}
+                            />
+
+                            <div style={{ textAlign: 'right', margin: '4px 0 14px' }}>
+                                <button type="button" onClick={() => cambiarVista('forgot')}
+                                    style={{ background: 'none', border: 'none', color: '#f5a623', fontSize: '12px', cursor: 'pointer', fontWeight: '600' }}>
+                                    ¿Olvidaste tu contraseña?
+                                </button>
+                            </div>
+
+                            <button className="auth-submit" type="submit" disabled={cargando}>
+                                {cargando
+                                    ? <><span className="auth-spin" /> Entrando…</>
+                                    : <>Entrar <ArrowRight size={15} /></>}
+                            </button>
+                        </form>
+
+                        {hasPIN && (
+                            <button onClick={() => setModoPIN(true)}
+                                style={{ width: '100%', marginTop: '10px', padding: '12px', background: '#f0f4f8', border: '1px solid #e2e8f0', borderRadius: '10px', fontSize: '13px', fontWeight: '600', cursor: 'pointer', color: '#1a2d42', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '8px' }}>
+                                <KeyRound size={15} /> Entrar con PIN
+                            </button>
+                        )}
+
+                        <div className="auth-toggle">
+                            <button className="on"><KeyRound size={14} /> Iniciar sesión</button>
+                            <button onClick={() => cambiarVista('register')}><UserPlus size={14} /> Crear cuenta</button>
+                        </div>
+                    </>
+
+                ) : vista === 'forgot' ? (
+                    <>
+                        <div style={{ textAlign: 'center', marginBottom: '20px' }}>
+                            <div style={{ marginBottom: '8px' }}><KeyRound size={32} color="#1a2d42" /></div>
+                            <div style={{ fontWeight: '700', fontSize: '15px', color: '#1a2d42' }}>Recuperar contraseña</div>
+                            <p style={{ fontSize: '13px', color: '#6b7a8d', margin: '6px 0 0' }}>
+                                {recPaso === 0
+                                    ? 'Te enviaremos un código de verificación a tu correo.'
+                                    : <>Código enviado a <strong>{recForm.email}</strong>. Revisa tu bandeja.</>}
+                            </p>
                         </div>
 
-                        <label className="fl">Correo</label>
-                        <input
-                            className="fi auth-input"
-                            type="email"
-                            value={loginForm.email}
-                            onChange={(e) => setLoginForm({ ...loginForm, email: e.target.value })}
-                            placeholder="dueno@mail.com"
-                        />
+                        {recPaso === 0 ? (
+                            <>
+                                <label className="fl">Correo electrónico</label>
+                                <input className="fi" type="email" value={recForm.email}
+                                    onChange={e => setRecForm(f => ({ ...f, email: e.target.value }))}
+                                    placeholder="tu@correo.com" />
+                                <button className="auth-submit" style={{ marginTop: '10px' }}
+                                    onClick={enviarCodigoRecuperacion}
+                                    disabled={recCargando || !recForm.email.trim()}>
+                                    {recCargando ? 'Enviando...' : 'Enviar código'}
+                                </button>
+                            </>
+                        ) : (
+                            <>
+                                <label className="fl">Código de verificación</label>
+                                <input className="fi" value={recForm.codigo}
+                                    onChange={e => setRecForm(f => ({ ...f, codigo: e.target.value }))}
+                                    placeholder="000000" maxLength={6} inputMode="numeric"
+                                    style={{ letterSpacing: '4px', fontSize: '20px', fontWeight: '700', textAlign: 'center', marginBottom: '10px' }} />
 
-                        <label className="fl">Contrasena</label>
-                        <input
-                            className="fi auth-input"
-                            type="password"
-                            value={loginForm.password}
-                            onChange={(e) => setLoginForm({ ...loginForm, password: e.target.value })}
-                            placeholder="Minimo 6 caracteres"
-                        />
+                                <label className="fl">Nueva contraseña</label>
+                                <div style={{ position: 'relative', marginBottom: '10px' }}>
+                                    <input className="fi" type={passVis.rec ? 'text' : 'password'}
+                                        value={recForm.nueva} style={{ paddingRight: '40px', marginBottom: 0 }}
+                                        onChange={e => setRecForm(f => ({ ...f, nueva: e.target.value }))}
+                                        placeholder="Mínimo 6 caracteres" />
+                                    <button type="button" onClick={() => setPassVis(p => ({ ...p, rec: !p.rec }))}
+                                        style={{ position: 'absolute', right: '10px', top: '50%', transform: 'translateY(-50%)', background: 'none', border: 'none', cursor: 'pointer', color: '#9aa5b4', display: 'flex', padding: 0 }}>
+                                        {passVis.rec ? <EyeOff size={16} /> : <Eye size={16} />}
+                                    </button>
+                                </div>
 
-                        <button className="auth-submit" type="submit">
-                            Entrar <ArrowRight size={15} />
+                                <label className="fl">Confirmar contraseña</label>
+                                <input className="fi" type="password"
+                                    value={recForm.confirmar} style={{ marginBottom: '10px' }}
+                                    onChange={e => setRecForm(f => ({ ...f, confirmar: e.target.value }))}
+                                    placeholder="Repite la contraseña" />
+
+                                {recForm.nueva && recForm.confirmar && recForm.nueva !== recForm.confirmar && (
+                                    <p style={{ fontSize: '12px', color: '#e74c3c', margin: '0 0 8px' }}>Las contraseñas no coinciden</p>
+                                )}
+
+                                <button className="auth-submit"
+                                    onClick={hacerResetPassword}
+                                    disabled={recCargando || !recForm.codigo.trim() || recForm.nueva.length < 6 || recForm.nueva !== recForm.confirmar}>
+                                    {recCargando ? 'Cambiando...' : 'Cambiar contraseña'}
+                                </button>
+
+                                <button type="button" onClick={enviarCodigoRecuperacion}
+                                    disabled={recCargando || recCountdown > 0}
+                                    style={{ background: 'none', border: 'none', color: '#9aa5b4', fontSize: '12px', cursor: 'pointer', marginTop: '8px', width: '100%' }}>
+                                    {recCountdown > 0 ? `Reenviar código en ${recCountdown}s` : 'Reenviar código'}
+                                </button>
+                            </>
+                        )}
+
+                        <button type="button" onClick={() => cambiarVista('login')}
+                            style={{ background: 'none', border: 'none', color: '#6b7a8d', fontSize: '13px', cursor: 'pointer', marginTop: '12px', display: 'flex', alignItems: 'center', gap: '6px' }}>
+                            <ChevronLeft size={14} /> Volver al inicio de sesión
                         </button>
-                    </form>
+                    </>
+
                 ) : (
-                    <form className="auth-card" onSubmit={(e) => { e.preventDefault(); onRegister(registerForm); }}>
-                        <div className="auth-copy">
-                            <h2>Crear cuenta</h2>
-                            <p>Lista una base de autenticacion para mostrar el producto.</p>
+                    <>
+                        <form onSubmit={handleRegister}>
+                            {[
+                                { key: 'nombre',  label: 'Nombre',  placeholder: 'Alejandro Ruiz',      type: 'text'  },
+                                { key: 'empresa', label: 'Empresa', placeholder: 'MaquiControl SAS',    type: 'text'  },
+                                { key: 'email',   label: 'Correo',  placeholder: 'correo@empresa.com',  type: 'email' },
+                            ].map(({ key, label, placeholder, type }) => (
+                                <div key={key}>
+                                    <label className="fl">{label}</label>
+                                    <input className="fi" type={type}
+                                        value={registerForm[key]}
+                                        onChange={e => { setRegisterForm(f => ({ ...f, [key]: e.target.value })); setErrores(er => ({ ...er, [key]: '' })); }}
+                                        onFocus={() => focus(label)}
+                                        placeholder={placeholder}
+                                        style={{ borderColor: errores[key] ? '#e74c3c' : '', marginBottom: errores[key] ? '2px' : '' }} />
+                                    {errores[key] && <span style={{ fontSize: '11px', color: '#e74c3c', display: 'block', marginBottom: '6px' }}>{errores[key]}</span>}
+                                </div>
+                            ))}
+
+                            <label className="fl">Contraseña</label>
+                            <PassInput
+                                value={registerForm.password}
+                                onChange={e => { setRegisterForm(f => ({ ...f, password: e.target.value })); setErrores(er => ({ ...er, password: '' })); }}
+                                onFocus={() => focus('Contraseña')}
+                                placeholder="Mínimo 6 caracteres"
+                                vis={passVis.reg}
+                                setVis={v => setPassVis(p => ({ ...p, reg: v(p.reg) }))}
+                                error={errores.password}
+                            />
+                            {errores.password && <span style={{ fontSize: '11px', color: '#e74c3c', display: 'block', marginBottom: '4px' }}>{errores.password}</span>}
+
+                            {registerForm.password && (
+                                <div style={{ marginBottom: '10px' }}>
+                                    <div style={{ display: 'flex', gap: '3px', marginBottom: '3px' }}>
+                                        {[1,2,3,4,5].map(i => (
+                                            <div key={i} style={{ flex: 1, height: '3px', borderRadius: '2px', background: i <= strength.score ? strength.color : '#e2e8f0', transition: 'background .25s' }} />
+                                        ))}
+                                    </div>
+                                    <span style={{ fontSize: '11px', color: strength.color, fontWeight: '600' }}>{strength.label}</span>
+                                </div>
+                            )}
+
+                            <label className="fl">Confirmar contraseña</label>
+                            <PassInput
+                                value={registerForm.confirmPassword}
+                                onChange={e => { setRegisterForm(f => ({ ...f, confirmPassword: e.target.value })); setErrores(er => ({ ...er, confirmPassword: '' })); }}
+                                onFocus={() => focus('Confirmar')}
+                                placeholder="Repite la contraseña"
+                                vis={passVis.reg2}
+                                setVis={v => setPassVis(p => ({ ...p, reg2: v(p.reg2) }))}
+                                error={errores.confirmPassword}
+                                success={passMatch}
+                            />
+                            {errores.confirmPassword && <span style={{ fontSize: '11px', color: '#e74c3c', display: 'block', marginBottom: '4px' }}>{errores.confirmPassword}</span>}
+                            {passMatch && <span style={{ fontSize: '11px', color: '#27ae60', display: 'block', marginBottom: '6px' }}>✔ Contraseñas coinciden</span>}
+
+                            <button className="auth-submit" type="submit" disabled={cargando} style={{ marginTop: '10px' }}>
+                                {cargando
+                                    ? <><span className="auth-spin" /> Creando cuenta…</>
+                                    : <>Crear cuenta <ArrowRight size={15} /></>}
+                            </button>
+                        </form>
+
+                        <div className="auth-toggle">
+                            <button onClick={() => cambiarVista('login')}><KeyRound size={14} /> Iniciar sesión</button>
+                            <button className="on"><UserPlus size={14} /> Crear cuenta</button>
                         </div>
-
-                        <div className="fg2 auth-grid">
-                            <div>
-                                <label className="fl">Nombre</label>
-                                <input
-                                    className="fi auth-input"
-                                    value={registerForm.nombre}
-                                    onChange={(e) => setRegisterForm({ ...registerForm, nombre: e.target.value })}
-                                    placeholder="Alejandro Ruiz"
-                                />
-                            </div>
-                            <div>
-                                <label className="fl">Empresa</label>
-                                <input
-                                    className="fi auth-input"
-                                    value={registerForm.empresa}
-                                    onChange={(e) => setRegisterForm({ ...registerForm, empresa: e.target.value })}
-                                    placeholder="MaquiControl SAS"
-                                />
-                            </div>
-                        </div>
-
-                        <label className="fl">Correo</label>
-                        <input
-                            className="fi auth-input"
-                            type="email"
-                            value={registerForm.email}
-                            onChange={(e) => setRegisterForm({ ...registerForm, email: e.target.value })}
-                            placeholder="correo@empresa.com"
-                        />
-
-                        <div className="fg2 auth-grid">
-                            <div>
-                                <label className="fl">Contrasena</label>
-                                <input
-                                    className="fi auth-input"
-                                    type="password"
-                                    value={registerForm.password}
-                                    onChange={(e) => setRegisterForm({ ...registerForm, password: e.target.value })}
-                                    placeholder="Minimo 6 caracteres"
-                                />
-                            </div>
-                            <div>
-                                <label className="fl">Confirmar</label>
-                                <input
-                                    className="fi auth-input"
-                                    type="password"
-                                    value={registerForm.confirmPassword}
-                                    onChange={(e) => setRegisterForm({ ...registerForm, confirmPassword: e.target.value })}
-                                    placeholder="Repite la contrasena"
-                                />
-                            </div>
-                        </div>
-
-                        <button className="auth-submit" type="submit">
-                            Crear cuenta <ArrowRight size={15} />
-                        </button>
-                    </form>
+                    </>
                 )}
-            </section>
+
+            </div>
+            </div>
         </div>
     );
 }
 
 function App() {
+    const [sharedToken] = useState(() => new URLSearchParams(window.location.search).get('token'));
     const [modulo, setModulo] = useState('dashboard');
     const { toasts, toast } = useToastState();
     const [finOpen, setFinOpen] = useState(false);
     const [finTab, setFinTab] = useState('ingresos');
     const [maqVista, setMaqVista] = useState('lista');
     const [user, setUser] = useState(null);
+    const [sbCol, setSbCol] = useState(false);
+    const [sbMob, setSbMob] = useState(false);
+    const [tourActivo, setTourActivo] = useState(false);
+    const [darkMode, setDarkMode] = useState(() => localStorage.getItem('mc_dark') === '1');
+    const [isOffline, setIsOffline] = useState(!window.navigator.onLine);
+    const [installPrompt, setInstallPrompt] = useState(null);
+    const [appInstalada, setAppInstalada] = useState(false);
+
+    const ir = (mod) => { setModulo(mod); setSbMob(false); };
+    const navFin2 = (tab) => { navFin(tab); setSbMob(false); };
+    const toggleDark = () => setDarkMode(d => !d);
 
     useEffect(() => {
-        setUser(getStoredSession());
+        const stored = getStoredSession();
+        setUser(stored);
+        if (stored?.hasPin && stored?.email) {
+            localStorage.setItem('mc_pin_email', stored.email);
+        }
     }, []);
+
+    useEffect(() => {
+        document.body.classList.toggle('dark', darkMode);
+        localStorage.setItem('mc_dark', darkMode ? '1' : '0');
+    }, [darkMode]);
+
+    useEffect(() => {
+        const goOff = () => setIsOffline(true);
+        const goOn  = () => setIsOffline(false);
+        window.addEventListener('offline', goOff);
+        window.addEventListener('online', goOn);
+        return () => { window.removeEventListener('offline', goOff); window.removeEventListener('online', goOn); };
+    }, []);
+
+    useEffect(() => {
+        if (window.matchMedia('(display-mode: standalone)').matches) {
+            setAppInstalada(true);
+            return;
+        }
+        const handler = (e) => { e.preventDefault(); setInstallPrompt(e); };
+        window.addEventListener('beforeinstallprompt', handler);
+        window.addEventListener('appinstalled', () => { setInstallPrompt(null); setAppInstalada(true); });
+        return () => window.removeEventListener('beforeinstallprompt', handler);
+    }, []);
+
+    const instalarApp = async () => {
+        if (!installPrompt) return;
+        installPrompt.prompt();
+        const { outcome } = await installPrompt.userChoice;
+        if (outcome === 'accepted') setInstallPrompt(null);
+    };
 
     const navFin = (tab) => { setModulo('finanzas'); setFinOpen(true); setFinTab(tab); };
     const irNuevaMaquina = () => { setMaqVista('nueva'); setModulo('maquinaria'); };
@@ -221,10 +558,24 @@ function App() {
         try {
             const { data } = await apiLogin({ email, password });
             localStorage.setItem(AUTH_USER_KEY, JSON.stringify(data));
+            if (data.user.hasPin) localStorage.setItem('mc_pin_email', data.user.email);
             setUser(data.user);
             toast(`Bienvenido, ${data.user.nombre}`, 's');
+            if (!localStorage.getItem('mc_tour_done')) setTourActivo(true);
         } catch (err) {
             toast(err.response?.data?.error || 'Correo o contrasena incorrectos', 'e');
+        }
+    };
+
+    const loginWithPin = async (email, pin) => {
+        try {
+            const { data } = await loginPin({ email, pin });
+            localStorage.setItem(AUTH_USER_KEY, JSON.stringify(data));
+            setUser(data.user);
+            toast(`Bienvenido, ${data.user.nombre}`, 's');
+            return true;
+        } catch {
+            return false;
         }
     };
 
@@ -267,27 +618,59 @@ function App() {
             case 'mantenimientos': return <Mantenimientos />;
             case 'combustible': return <Combustible />;
             case 'reportes': return <Reportes />;
-            default: return <Dashboard />;
+            case 'faenas': return <Faenas />;
+            case 'perfil': return <Perfil user={user} onUpdate={u => setUser(prev => ({ ...prev, ...u }))} onIniciarTour={() => { setTourActivo(true); setModulo('dashboard'); }} />;
+            default: return <Dashboard onIrMaquinaria={irMaquinaria} onNuevaMaquina={irNuevaMaquina} />;
         }
     };
 
+    if (sharedToken) return <VistaCompartida token={sharedToken} />;
+
     return (
         <ToastContext.Provider value={toast}>
-            {!user ? (
-                <AuthScreen onLogin={login} onRegister={register} />
+            {tourActivo && (
+                <TourGuiado
+                    onCerrar={() => setTourActivo(false)}
+                    onIrModulo={mod => { setModulo(mod); setSbMob(false); }}
+                />
+            )}
+            {isOffline ? (
+                <OfflinePage onReintentar={() => { if (window.navigator.onLine) setIsOffline(false); else toast('Sigue sin conexión', 'e'); }} />
+            ) : !user ? (
+                <AuthScreen onLogin={login} onRegister={register} onLoginPin={loginWithPin} darkMode={darkMode} toggleDark={toggleDark} />
             ) : isOperatorRole(user.rol) ? (
                 <PortalOperador user={user} onLogout={logout} />
             ) : (
                 <div className="app">
-                    <div className="sb">
+                    {!sbMob && <button className="hamburger" onClick={() => setSbMob(true)}><Menu size={18} /></button>}
+                    <div className={`sb-overlay${sbMob ? ' show' : ''}`} onClick={() => setSbMob(false)} />
+                    <div className={`sb${sbCol ? ' col' : ''}${sbMob ? ' mob-open' : ''}`}>
                         <div className="sb-head">
-                            <div>
-                                <div className="logo">Maqui<span>Control</span></div>
-                                <div className="sb-badge">{user.rol || 'Administrador'}</div>
-                            </div>
+                            {sbCol ? (
+                                <>
+                                    <div className="sb-monogram">M<span>C</span></div>
+                                    <button className="col-btn" onClick={() => setSbCol(false)} title="Expandir">
+                                        <ChevronRight size={13} />
+                                    </button>
+                                </>
+                            ) : (
+                                <>
+                                    <div>
+                                        <div className="logo">Maqui<span>Control</span></div>
+                                        <div className="sb-badge">{user.rol || 'Admin'}</div>
+                                    </div>
+                                    <button className="col-btn" onClick={() => setSbCol(true)} title="Colapsar">
+                                        <ChevronLeft size={13} />
+                                    </button>
+                                </>
+                            )}
+                            {/* Botón cerrar solo en móvil */}
+                            <button className="sb-close-mob" onClick={() => setSbMob(false)} title="Cerrar">
+                                <ChevronLeft size={15} />
+                            </button>
                         </div>
 
-                        <div className="sb-user">
+                        <div className="sb-user" onClick={() => { ir('perfil'); }} style={{ cursor: 'pointer' }} title="Ver perfil">
                             <div className="av">{user.nombre?.charAt(0)?.toUpperCase() || 'U'}</div>
                             <div className="sb-uinfo">
                                 <p>{user.nombre || 'Usuario'}</p>
@@ -297,50 +680,74 @@ function App() {
 
                         <nav className="nav">
                             <div className="ns">Principal</div>
-                            <div className={`ni ${modulo === 'dashboard' ? 'active' : ''}`} onClick={() => setModulo('dashboard')}>
+                            <div className={`ni ${modulo === 'dashboard' ? 'active' : ''}`} onClick={() => ir('dashboard')}>
                                 <span className="ico"><BarChart2 size={18} /></span><span className="sb-label">Dashboard</span>
                             </div>
 
                             <div className="ns">Gestión</div>
-                            <div className={`ni ${modulo === 'maquinaria' ? 'active' : ''}`} onClick={irMaquinaria}>
-                                <span className="ico"><Tractor size={18} /></span><span className="sb-label">Maquinaria</span>
+                            <div className={`ni ${modulo === 'maquinaria' ? 'active' : ''}`} onClick={() => { irMaquinaria(); setSbMob(false); }}>
+                                <span className="ico"><GiBulldozer size={18} /></span><span className="sb-label">Maquinaria</span>
                             </div>
 
                             <div
                                 className={`ni ${modulo === 'finanzas' ? 'active' : ''} ${finOpen ? 'exp' : ''}`}
-                                onClick={() => { setModulo('finanzas'); setFinOpen(!finOpen); }}
+                                onClick={() => { ir('finanzas'); setFinOpen(!finOpen); }}
                             >
                                 <span className="ico"><DollarSign size={18} /></span><span className="sb-label">Finanzas</span>
                                 <span className="arr">›</span>
                             </div>
                             <div className={`ng ${finOpen ? 'open' : ''}`}>
-                                <div className={`nsub ${modulo === 'finanzas' && finTab === 'ingresos' ? 'active' : ''}`} onClick={() => navFin('ingresos')}>› Ingresos</div>
-                                <div className={`nsub ${modulo === 'finanzas' && finTab === 'gastos' ? 'active' : ''}`} onClick={() => navFin('gastos')}>› Gastos</div>
-                                <div className={`nsub ${modulo === 'finanzas' && finTab === 'salarios' ? 'active' : ''}`} onClick={() => navFin('salarios')}>› Salarios</div>
-                                <div className={`nsub ${modulo === 'finanzas' && finTab === 'pagos' ? 'active' : ''}`} onClick={() => navFin('pagos')}>› Pagos Clientes</div>
+                                <div className={`nsub ${modulo === 'finanzas' && finTab === 'ingresos' ? 'active' : ''}`} onClick={() => navFin2('ingresos')}>› Ingresos</div>
+                                <div className={`nsub ${modulo === 'finanzas' && finTab === 'gastos' ? 'active' : ''}`} onClick={() => navFin2('gastos')}>› Gastos</div>
+                                <div className={`nsub ${modulo === 'finanzas' && finTab === 'salarios' ? 'active' : ''}`} onClick={() => navFin2('salarios')}>› Salarios</div>
+                                <div className={`nsub ${modulo === 'finanzas' && finTab === 'pagos' ? 'active' : ''}`} onClick={() => navFin2('pagos')}>› Pagos Clientes</div>
                             </div>
 
-                            <div className={`ni ${modulo === 'operadores' ? 'active' : ''}`} onClick={() => setModulo('operadores')}>
+                            <div className={`ni ${modulo === 'faenas' ? 'active' : ''}`} onClick={() => ir('faenas')}>
+                                <span className="ico"><Briefcase size={18} /></span><span className="sb-label">Periodos</span>
+                            </div>
+
+                            <div className={`ni ${modulo === 'operadores' ? 'active' : ''}`} onClick={() => ir('operadores')}>
                                 <span className="ico"><HardHat size={18} /></span><span className="sb-label">Operadores</span>
                             </div>
-                            <div className={`ni ${modulo === 'mantenimientos' ? 'active' : ''}`} onClick={() => setModulo('mantenimientos')}>
+                            <div className={`ni ${modulo === 'mantenimientos' ? 'active' : ''}`} onClick={() => ir('mantenimientos')}>
                                 <span className="ico"><Wrench size={18} /></span><span className="sb-label">Mantenimientos</span>
                             </div>
-                            <div className={`ni ${modulo === 'reportes' ? 'active' : ''}`} onClick={() => setModulo('reportes')}>
+                            <div className={`ni ${modulo === 'reportes' ? 'active' : ''}`} onClick={() => ir('reportes')}>
                                 <span className="ico"><FileText size={18} /></span><span className="sb-label">Reportes</span>
                             </div>
-                            <div className={`ni ${modulo === 'combustible' ? 'active' : ''}`} onClick={() => setModulo('combustible')}>
+                            <div className={`ni ${modulo === 'combustible' ? 'active' : ''}`} onClick={() => ir('combustible')}>
                                 <span className="ico"><Fuel size={18} /></span><span className="sb-label">Combustible</span>
+                            </div>
+                            <div className={`ni ${modulo === 'mapa' ? 'active' : ''}`} onClick={() => ir('mapa')}>
+                                <span className="ico"><Map size={18} /></span><span className="sb-label">Mapa</span>
                             </div>
                         </nav>
 
+                        <button className="dark-btn" onClick={toggleDark}>
+                            <span className="ico">{darkMode ? <Sun size={17} /> : <Moon size={17} />}</span>
+                            <span className="sb-label">{darkMode ? 'Modo claro' : 'Modo oscuro'}</span>
+                        </button>
+                        {installPrompt && !appInstalada && (
+                            <button className="dark-btn" onClick={instalarApp} title="Instalar MaquiControl como app de escritorio" style={{ color: '#f5a623', borderColor: '#f5a623' }}>
+                                <span className="ico"><Download size={17} /></span>
+                                <span className="sb-label">Instalar app</span>
+                            </button>
+                        )}
                         <button className="btn-exit" onClick={logout}>
                             <span><LogOut size={16} /></span><span className="sb-label">Cerrar sesión</span>
                         </button>
                     </div>
 
                     <div className="main">
-                        {renderModulo()}
+                        {/* Mapa siempre montado — visibility toggle evita que Leaflet se destruya al cambiar módulo */}
+                        <div style={modulo === 'mapa'
+                            ? { display: 'flex', flexDirection: 'column', height: '100%' }
+                            : { position: 'absolute', top: 0, left: 0, width: '100%', height: '100vh', visibility: 'hidden', pointerEvents: 'none' }
+                        }>
+                            <Mapa />
+                        </div>
+                        {modulo !== 'mapa' && renderModulo()}
                     </div>
                 </div>
             )}

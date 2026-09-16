@@ -4,21 +4,25 @@ import {
     createHora,
     deleteHora,
     getMaquinas,
-    createSalario,
+    getMisMaquinasAPI,
     createIngreso,
-    createGasto,
     getPeriodosAPI,
     createPeriodoAPI,
     updatePeriodoAPI,
+    deletePeriodoAPI,
     updateOperadorAPI,
+    getTelegramCodeAPI,
+    unlinkTelegramAPI,
+    getNovedadesAPI,
+    updateNovedadEstado,
 } from '../../api';
 import { useToast } from '../../utils/toast';
 import { useConfirm } from '../../utils/ConfirmModal';
+import { usePaginacion, Paginacion } from '../../utils/Paginacion';
 import {
     ClipboardList,
     Clock,
     Calendar,
-    StopCircle,
     HardHat,
     Tractor,
     AlertTriangle,
@@ -28,10 +32,16 @@ import {
     Check,
     Trash2,
     Info,
-    Briefcase,
     Gauge,
     Pencil,
+    StopCircle,
+    Bell,
+    CheckCircle,
 } from 'lucide-react';
+import MoneyInput from '../../utils/MoneyInput';
+import { fmtFecha } from '../../utils/fmtFecha';
+import { useSortable } from '../../utils/useSortable';
+import { useDateRange, DateRangePicker } from '../../utils/useDateRange';
 import { GiBulldozer } from 'react-icons/gi';
 import { TbBackhoe } from 'react-icons/tb';
 
@@ -61,6 +71,11 @@ function DetalleOperador({ operador, onVolver, modoPortal = false }) {
     const [horas, setHoras] = useState([]);
     const [maquinas, setMaquinas] = useState([]);
     const [periodos, setPeriodos] = useState([]);
+    const [tgCode, setTgCode] = useState(null);
+    const [tgDeepLink, setTgDeepLink] = useState(null);
+    const [tgVinculado, setTgVinculado] = useState(!!operador.telegramChatId);
+    const [tgCargando, setTgCargando] = useState(false);
+    const [novedadesOp, setNovedadesOp] = useState([]);
 
     const [horaForm, setHoraForm] = useState({
         maquinaNombre: '',
@@ -71,11 +86,11 @@ function DetalleOperador({ operador, onVolver, modoPortal = false }) {
         horometroFin: '',
     });
 
-    const [mostrarDescanso, setMostrarDescanso] = useState(false);
-    const [anticipoExtra, setAnticipoExtra] = useState('');
-    const [notaDescanso, setNotaDescanso] = useState('');
     const [anticipoInput, setAnticipoInput] = useState('');
     const [mostrarAnticipoForm, setMostrarAnticipoForm] = useState(false);
+
+    const [editandoFechaPeriodo, setEditandoFechaPeriodo] = useState(false);
+    const [fechaPeriodoInput, setFechaPeriodoInput] = useState('');
 
     const [editForm, setEditForm] = useState({
         nombre: operador.nombre || '',
@@ -96,30 +111,62 @@ function DetalleOperador({ operador, onVolver, modoPortal = false }) {
             .catch(() => toast('No se pudo actualizar el operador', 'e'));
     };
 
-    const cargar = useCallback(() => {
-        return Promise.all([
+    const fetchMaquinas = modoPortal ? getMisMaquinasAPI : getMaquinas;
+
+    const cargar = useCallback(async () => {
+        const [horasRes, maquinasRes, periodosRes] = await Promise.all([
             getHorasOperador(operador.id),
-            getMaquinas(),
+            fetchMaquinas(),
             getPeriodosAPI(operador.id),
-        ]).then(([horasRes, maquinasRes, periodosRes]) => {
-            setHoras(horasRes.data);
-            setMaquinas(maquinasRes.data);
-            setPeriodos((periodosRes.data || []).map(normalizePeriodo));
-        });
+        ]);
+        setHoras(horasRes.data);
+        setMaquinas(maquinasRes.data);
+        setPeriodos((periodosRes.data || []).map(normalizePeriodo));
     }, [operador.id]);
 
     useEffect(() => {
         const init = async () => {
             try {
-                await cargar();
-                const periodosRes = await getPeriodosAPI(operador.id);
-                const periodosActuales = (periodosRes.data || []).map(normalizePeriodo);
+                const [horasRes, maquinasRes, periodosRes] = await Promise.all([
+                    getHorasOperador(operador.id),
+                    fetchMaquinas(),
+                    getPeriodosAPI(operador.id),
+                ]);
+                const horasData = horasRes.data;
+                setHoras(horasData);
+                setMaquinas(maquinasRes.data);
 
-                if (!periodosActuales.some((p) => p.estado === 'activo')) {
+                const periodosActuales = (periodosRes.data || []).map(normalizePeriodo);
+                const activeP = periodosActuales.find(p => p.estado === 'activo');
+                const hayCerrados = periodosActuales.some(p => p.estado !== 'activo');
+
+                if (!activeP) {
+                    // no hay periodo activo — crear uno anclado al ultimo id
+                    const lastHoraId = horasData.length > 0
+                        ? Math.max(...horasData.map(h => Number(h.id)))
+                        : null;
                     await createPeriodoAPI(operador.id, {
-                        fecha_inicio: hoy(),
+                        fechaInicio: hoy(),
                         estado: 'activo',
                         anticipos: 0,
+                        desdeHoraId: lastHoraId,
+                    });
+                    const nuevos = await getPeriodosAPI(operador.id);
+                    setPeriodos((nuevos.data || []).map(normalizePeriodo));
+                } else if (!activeP.desdeHoraId && hayCerrados) {
+                    // periodo activo sin ancla creado por codigo viejo — corregir automaticamente
+                    const maxId = horasData.length > 0
+                        ? Math.max(...horasData.map(h => Number(h.id)))
+                        : null;
+                    await updatePeriodoAPI(activeP.id, {
+                        estado: activeP.estado,
+                        anticipos: activeP.anticipos || 0,
+                        fechaFin: activeP.fechaFin || null,
+                        horasTotal: activeP.horasTotal,
+                        salarioBruto: activeP.salarioBruto,
+                        salarioNeto: activeP.salarioNeto,
+                        nota: activeP.nota || null,
+                        desdeHoraId: maxId,
                     });
                     const nuevos = await getPeriodosAPI(operador.id);
                     setPeriodos((nuevos.data || []).map(normalizePeriodo));
@@ -130,9 +177,11 @@ function DetalleOperador({ operador, onVolver, modoPortal = false }) {
                 console.error(err);
             }
         };
-
         init();
-    }, [cargar, operador.id]);
+        if (!modoPortal) {
+            getNovedadesAPI().then(r => setNovedadesOp((r.data || []).filter(n => n.operadorId === operador.id))).catch(() => {});
+        }
+    }, [operador.id]);
 
     const periodoActivo = periodos.find((p) => p.estado === 'activo') || null;
     const maqAsignada = maquinas.find((m) =>
@@ -140,20 +189,34 @@ function DetalleOperador({ operador, onVolver, modoPortal = false }) {
         (operador.id && String(m.operador_id) === String(operador.id))
     ) || null;
     const valorHora = maqAsignada?.valorHoraOperador || 0;
+
+    useEffect(() => {
+        if (maqAsignada) {
+            setHoraForm(prev => ({
+                ...prev,
+                maquinaNombre: maqAsignada.nombre,
+                horometroInicio: maqAsignada.horometroActual || ''
+            }));
+        }
+    }, [maqAsignada?.nombre]);
     const valorHoraMaquina = maqAsignada?.valorHoraMaquina || 0;
 
-    const horasPeriodo = periodoActivo
-        ? horas
-            .filter((h) => periodoActivo.desdeHoraId != null
-                ? Number(h.id) > Number(periodoActivo.desdeHoraId)
-                : h.fecha >= (periodoActivo.fechaInicio || hoy()))
-            .reduce((acc, h) => acc + getHrs(h), 0)
-        : horas.reduce((acc, h) => acc + getHrs(h), 0);
+    const horasDelPeriodo = periodoActivo
+        ? horas.filter((h) => periodoActivo.desdeHoraId != null
+            ? Number(h.id) > Number(periodoActivo.desdeHoraId)
+            : h.fecha >= (periodoActivo.fechaInicio || hoy()))
+        : [];
+
+    const horasPeriodo = horasDelPeriodo.reduce((acc, h) => acc + getHrs(h), 0);
 
     const salarioBruto = horasPeriodo * valorHora;
     const anticipos = periodoActivo?.anticipos || 0;
     const salarioNeto = salarioBruto - anticipos;
     const totalHorasAcumuladas = horas.reduce((acc, h) => acc + getHrs(h), 0);
+
+    const { filtrado: horasRango, desde: hrDesde, setDesde: setHrDesde, hasta: hrHasta, setHasta: setHrHasta } = useDateRange(horas, 'fecha');
+    const { sorted: horasOrdenadas, Th: ThHora } = useSortable(horasRango, 'fecha', 'desc');
+    const pagHoras = usePaginacion(horasOrdenadas, 20);
 
     const calcularHoras = (entrada, salida) => {
         if (!entrada || !salida) return 0;
@@ -167,6 +230,29 @@ function DetalleOperador({ operador, onVolver, modoPortal = false }) {
 
     const refrescarPeriodos = () =>
         getPeriodosAPI(operador.id).then((res) => setPeriodos((res.data || []).map(normalizePeriodo)));
+
+    const cerrarPeriodo = async (periodo) => {
+        if (!await confirm('¿Cerrar este periodo y empezar uno nuevo en cero?')) return;
+        await updatePeriodoAPI(periodo.id, {
+            estado: 'cerrado',
+            fechaFin: hoy(),
+            horasTotal: horasPeriodo,
+            salarioBruto,
+            salarioNeto,
+            anticipos,
+            nota: periodo.nota || null,
+            desdeHoraId: periodo.desdeHoraId,
+        });
+        const maxId = horas.length > 0 ? Math.max(...horas.map(h => Number(h.id))) : null;
+        await createPeriodoAPI(operador.id, {
+            fechaInicio: hoy(),
+            estado: 'activo',
+            anticipos: 0,
+            desdeHoraId: maxId,
+        });
+        await refrescarPeriodos();
+        toast('Periodo cerrado — comenzó periodo nuevo en cero');
+    };
 
     const registrarHoras = () => {
         if (!horaForm.maquinaNombre || !horaForm.horaEntrada || !horaForm.horaSalida) {
@@ -217,6 +303,29 @@ function DetalleOperador({ operador, onVolver, modoPortal = false }) {
             }).catch(console.error);
     };
 
+    const guardarFechaPeriodo = () => {
+        if (!fechaPeriodoInput) return toast('Selecciona una fecha', 'e');
+        if (!periodoActivo) return toast('No hay periodo activo', 'e');
+
+        updatePeriodoAPI(periodoActivo.id, {
+            estado: periodoActivo.estado,
+            anticipos: periodoActivo.anticipos || 0,
+            fechaFin: periodoActivo.fechaFin || null,
+            horasTotal: periodoActivo.horasTotal,
+            salarioBruto: periodoActivo.salarioBruto,
+            salarioNeto: periodoActivo.salarioNeto,
+            nota: periodoActivo.nota || null,
+            fechaInicio: fechaPeriodoInput,
+            // Una fecha manual reemplaza el ancla por horaId — de lo contrario seguiria
+            // contando horas solo desde el momento en que se creo el periodo.
+            desdeHoraId: null,
+        }).then(() => refrescarPeriodos())
+            .then(() => {
+                toast('Fecha de inicio del periodo actualizada');
+                setEditandoFechaPeriodo(false);
+            }).catch(console.error);
+    };
+
     const registrarAnticipo = () => {
         const val = parseFloat(anticipoInput || 0);
         if (!val || val <= 0) return toast('Ingresa un monto valido', 'e');
@@ -225,12 +334,12 @@ function DetalleOperador({ operador, onVolver, modoPortal = false }) {
         updatePeriodoAPI(periodoActivo.id, {
             estado: periodoActivo.estado,
             anticipos: (periodoActivo.anticipos || 0) + val,
-            fecha_fin: periodoActivo.fechaFin || null,
-            horas_total: periodoActivo.horasTotal,
-            salario_bruto: periodoActivo.salarioBruto,
-            salario_neto: periodoActivo.salarioNeto,
+            fechaFin: periodoActivo.fechaFin || null,
+            horasTotal: periodoActivo.horasTotal,
+            salarioBruto: periodoActivo.salarioBruto,
+            salarioNeto: periodoActivo.salarioNeto,
             nota: periodoActivo.nota || null,
-            desde_hora_id: periodoActivo.desdeHoraId,
+            desdeHoraId: periodoActivo.desdeHoraId,
         }).then(() => refrescarPeriodos())
             .then(() => {
                 toast(`Anticipo de ${fmt(val)} registrado`);
@@ -239,60 +348,40 @@ function DetalleOperador({ operador, onVolver, modoPortal = false }) {
             }).catch(console.error);
     };
 
-    const registrarDescanso = () => {
-        if (!periodoActivo) return toast('No hay periodo activo', 'e');
-
-        const anticTot = (periodoActivo.anticipos || 0) + parseFloat(anticipoExtra || 0);
-        const bruto = horasPeriodo * valorHora;
-        const neto = bruto - anticTot;
-        const ultimaHoraId = horas.reduce((max, h) => Math.max(max, Number(h.id) || 0), 0);
-
-        createSalario({
-            operadorNombre: operador.nombre,
-            maquinaNombre: maqAsignada?.nombre || '-',
-            horasTrabajadas: horasPeriodo,
-            valorHora,
-            totalBruto: bruto,
-            descuentos: anticTot,
-            totalNeto: neto,
-            fecha: hoy(),
-            estado: 'Pendiente',
-            nota: notaDescanso || `Descanso ${periodoActivo.fechaInicio} -> ${hoy()}`,
-        }).then(() => createGasto({
-            maquinaNombre: maqAsignada?.nombre || '-',
-            descripcion: `Salario ${operador.nombre} - ${horasPeriodo} hrs (${periodoActivo.fechaInicio} -> ${hoy()})`,
-            categoria: 'Salarios',
-            monto: neto,
-            fecha: hoy(),
-        })).then(() => updatePeriodoAPI(periodoActivo.id, {
-            estado: 'cerrado',
-            anticipos: anticTot,
-            fecha_fin: hoy(),
-            horas_total: horasPeriodo,
-            salario_bruto: bruto,
-            salario_neto: neto,
-            nota: notaDescanso || null,
-            desde_hora_id: periodoActivo.desdeHoraId,
-        })).then(() => createPeriodoAPI(operador.id, {
-            fecha_inicio: hoy(),
-            estado: 'activo',
-            anticipos: 0,
-            desde_hora_id: ultimaHoraId,
-        })).then(() => refrescarPeriodos())
-            .then(() => {
-                setMostrarDescanso(false);
-                setAnticipoExtra('');
-                setNotaDescanso('');
-                toast('Descanso registrado - liquidacion creada en Salarios');
-            }).catch(console.error);
+    const generarCodigoTelegram = async () => {
+        setTgCargando(true);
+        try {
+            const { data } = await getTelegramCodeAPI(operador.id);
+            setTgCode(data.code);
+            setTgDeepLink(data.deepLink);
+            setTgVinculado(data.vinculado);
+        } catch { toast('No se pudo generar el código', 'e'); }
+        finally { setTgCargando(false); }
     };
 
+    const desvincularTelegram = async () => {
+        if (!await confirm('¿Desvincular Telegram de este operador?')) return;
+        try {
+            await unlinkTelegramAPI(operador.id);
+            setTgVinculado(false);
+            setTgCode(null);
+            setTgDeepLink(null);
+            toast('Telegram desvinculado');
+        } catch { toast('Error al desvincular', 'e'); }
+    };
+
+    const pendientesOp = novedadesOp.filter(n => n.estado === 'pendiente').length;
     const TABS = [
         <><ClipboardList size={14} style={{ marginRight: '5px', verticalAlign: 'middle' }} />Resumen</>,
         <><Clock size={14} style={{ marginRight: '5px', verticalAlign: 'middle' }} />Registrar Horas</>,
         <><Calendar size={14} style={{ marginRight: '5px', verticalAlign: 'middle' }} />Historial</>,
-        <><StopCircle size={14} style={{ marginRight: '5px', verticalAlign: 'middle' }} />Periodos</>,
-        ...(!modoPortal ? [<><Pencil size={14} style={{ marginRight: '5px', verticalAlign: 'middle' }} />Editar</>] : []),
+        <><Calendar size={14} style={{ marginRight: '5px', verticalAlign: 'middle' }} />Periodos</>,
+        ...(!modoPortal ? [
+            <span style={{ display: 'inline-flex', alignItems: 'center', gap: '5px' }}>
+                <Bell size={14} />Novedades{pendientesOp > 0 && <span style={{ background: '#e74c3c', color: '#fff', fontSize: '10px', fontWeight: '700', borderRadius: '99px', padding: '0 5px' }}>{pendientesOp}</span>}
+            </span>,
+            <><Pencil size={14} style={{ marginRight: '5px', verticalAlign: 'middle' }} />Editar</>,
+        ] : []),
     ];
 
     return (
@@ -312,7 +401,9 @@ function DetalleOperador({ operador, onVolver, modoPortal = false }) {
                         <div className="dhi"><HardHat size={28} /></div>
                         <div>
                             <h2>{operadorLocal.nombre}</h2>
-                            <p>Cedula: {operadorLocal.cedula || '-'} · Tel: {operadorLocal.telefono || '-'} · {operadorLocal.email || '-'}</p>
+                            <p>Cedula: {operadorLocal.cedula || '-'} · Tel: {operadorLocal.telefono || '-'} · {operadorLocal.email || '-'}
+                                {tgVinculado && <span style={{ marginLeft: '8px', fontSize: '11px', background: '#e8f4fd', color: '#2980b9', border: '1px solid #aed6f1', borderRadius: '10px', padding: '1px 7px', fontWeight: '600' }}>✈ Telegram</span>}
+                            </p>
                             {operador.observaciones && (
                                 <p style={{ fontSize: '11px', color: '#6b7a8d', marginTop: '2px' }}>{operador.observaciones}</p>
                             )}
@@ -323,7 +414,7 @@ function DetalleOperador({ operador, onVolver, modoPortal = false }) {
                                 : <span className="b falla">Sin maquina asignada</span>}
                             {valorHora > 0 && <span className="b hrs">{fmt(valorHora)}/hr</span>}
                             <span className="b" style={{ background: '#e8f5e9', color: '#27ae60', border: '1px solid #a8d5b5' }}>
-                                <Clock size={12} style={{ marginRight: '4px', verticalAlign: 'middle' }} /> {totalHorasAcumuladas.toLocaleString('es-CO')} hrs totales
+                                <Clock size={12} style={{ marginRight: '4px', verticalAlign: 'middle' }} /> {horasPeriodo.toLocaleString('es-CO')} hrs este periodo
                             </span>
                         </div>
                     </div>
@@ -349,7 +440,7 @@ function DetalleOperador({ operador, onVolver, modoPortal = false }) {
                                     <span className="ci"><Clock size={22} /></span>
                                     <div className="cl">Horas periodo</div>
                                     <div className="cv">{horasPeriodo.toLocaleString('es-CO')}</div>
-                                    <div className="cs">desde {periodoActivo?.fechaInicio || '-'}</div>
+                                    <div className="cs">desde {fmtFecha(periodoActivo?.fechaInicio)}</div>
                                 </div>
                                 <div className="card green">
                                     <span className="ci"><TrendingUp size={22} /></span>
@@ -374,10 +465,26 @@ function DetalleOperador({ operador, onVolver, modoPortal = false }) {
                             {periodoActivo && (
                                 <div className="ale" style={{ background: '#fff8e7', borderColor: '#f5a623' }}>
                                     <Calendar size={18} />
-                                    <div>
-                                        <p>Periodo activo desde <strong>{periodoActivo.fechaInicio}</strong></p>
+                                    <div style={{ flex: 1 }}>
+                                        {editandoFechaPeriodo ? (
+                                            <div style={{ display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap' }}>
+                                                <input className="fi" type="date" style={{ margin: 0, maxWidth: '160px' }}
+                                                    value={fechaPeriodoInput} onChange={(e) => setFechaPeriodoInput(e.target.value)} />
+                                                <button className="bp" style={{ fontSize: '12px' }} onClick={guardarFechaPeriodo}>
+                                                    <CheckCircle size={12} style={{ verticalAlign: 'middle' }} /> Guardar
+                                                </button>
+                                                <button className="bs" style={{ fontSize: '12px' }} onClick={() => setEditandoFechaPeriodo(false)}>Cancelar</button>
+                                            </div>
+                                        ) : (
+                                            <p>Periodo activo desde <strong>{fmtFecha(periodoActivo.fechaInicio)}</strong>
+                                                <button className="icon-btn" style={{ marginLeft: '6px' }} title="Cambiar fecha de inicio"
+                                                    onClick={() => { setFechaPeriodoInput(periodoActivo.fechaInicio || hoy()); setEditandoFechaPeriodo(true); }}>
+                                                    <Pencil size={12} />
+                                                </button>
+                                            </p>
+                                        )}
                                         <span className="ale-desc">
-                                            {horasPeriodo} hrs · {fmt(salarioBruto)} bruto · {fmt(anticipos)} anticipos -> neto <strong>{fmt(salarioNeto)}</strong>
+                                            {horasPeriodo} hrs · {fmt(salarioBruto)} bruto · {fmt(anticipos)} anticipos → neto <strong>{fmt(salarioNeto)}</strong>
                                         </span>
                                     </div>
                                 </div>
@@ -398,68 +505,23 @@ function DetalleOperador({ operador, onVolver, modoPortal = false }) {
                             <div style={{ display: 'flex', gap: '10px', marginBottom: '12px', flexWrap: 'wrap' }}>
                                 <button className="bp" onClick={() => setTab(1)}><Clock size={14} style={{ marginRight: '5px', verticalAlign: 'middle' }} /> Registrar Horas</button>
                                 <button className="bs" onClick={() => setMostrarAnticipoForm(!mostrarAnticipoForm)}><TrendingDown size={14} style={{ marginRight: '5px', verticalAlign: 'middle' }} /> Anticipo</button>
-                                <button className="bs" style={{ background: '#c0392b', color: '#fff', border: 'none' }} onClick={() => setMostrarDescanso(true)}>
-                                    <StopCircle size={14} style={{ marginRight: '5px', verticalAlign: 'middle' }} /> Registrar Descanso
-                                </button>
                             </div>
 
                             {mostrarAnticipoForm && (
-                                <div style={{ display: 'flex', gap: '8px', alignItems: 'center', marginBottom: '16px' }}>
-                                    <input className="fi" type="number" style={{ margin: 0, maxWidth: '180px' }} placeholder="Monto anticipo ($)" value={anticipoInput} onChange={(e) => setAnticipoInput(e.target.value)} />
+                                <div style={{ display: 'flex', gap: '8px', alignItems: 'center', marginBottom: '16px', flexWrap: 'wrap' }}>
+                                    <MoneyInput className="fi" style={{ margin: 0, maxWidth: '180px', flex: '1 1 160px' }} placeholder="Monto anticipo ($)" value={anticipoInput} onChange={(e) => setAnticipoInput(e.target.value)} />
                                     <button className="bp" onClick={registrarAnticipo}>Guardar</button>
                                     <button className="bs" onClick={() => { setMostrarAnticipoForm(false); setAnticipoInput(''); }}>Cancelar</button>
                                 </div>
                             )}
 
-                            {mostrarDescanso && (
-                                <div className="fc" style={{ borderLeft: '4px solid #e74c3c' }}>
-                                    <h3 style={{ display: 'flex', alignItems: 'center', gap: '8px' }}><StopCircle size={18} /> Registrar Descanso - Liquidacion del periodo</h3>
-                                    <p className="fd">Se cierra el periodo actual, se crea la liquidacion en Salarios y se abre un periodo nuevo.</p>
-                                    <div className="rsum">
-                                        <h4 style={{ display: 'flex', alignItems: 'center', gap: '6px' }}><ClipboardList size={16} /> Resumen del periodo</h4>
-                                        <div className="rr"><span>Periodo</span><span>{periodoActivo?.fechaInicio} -> {hoy()}</span></div>
-                                        <div className="rr"><span>Horas trabajadas</span><span><strong>{horasPeriodo} hrs</strong></span></div>
-                                        <div className="rr"><span>Valor/hora</span><span>{fmt(valorHora)}</span></div>
-                                        <div className="rr"><span>Salario bruto</span><span className="pos">{fmt(salarioBruto)}</span></div>
-                                        <div className="rr"><span>Anticipos acumulados</span><span className="neg">{fmt(anticipos)}</span></div>
-                                    </div>
-                                    <div className="fg2">
-                                        <div>
-                                            <label className="fl">Anticipo adicional al cierre ($)</label>
-                                            <input className="fi" type="number" value={anticipoExtra} onChange={(e) => setAnticipoExtra(e.target.value)} placeholder="0" />
-                                        </div>
-                                        <div>
-                                            <label className="fl">Nota (opcional)</label>
-                                            <input className="fi" value={notaDescanso} onChange={(e) => setNotaDescanso(e.target.value)} placeholder="Ej: Descanso semana santa" />
-                                        </div>
-                                    </div>
-                                    <div className="rbox">
-                                        <div>
-                                            <div className="rl">Total a pagar</div>
-                                            <div className="rv">{fmt(salarioBruto - anticipos - parseFloat(anticipoExtra || 0))}</div>
-                                            <div className="rf">{fmt(salarioBruto)} - {fmt(anticipos + parseFloat(anticipoExtra || 0))} anticipos</div>
-                                        </div>
-                                        <div style={{ textAlign: 'right' }}>
-                                            <div style={{ color: '#6b7a8d', fontSize: '11px' }}>Se crea en</div>
-                                            <div style={{ color: '#27ae60', fontSize: '12px', fontWeight: '700', display: 'flex', alignItems: 'center', gap: '4px' }}><Briefcase size={13} /> Salarios</div>
-                                        </div>
-                                    </div>
-                                    <div style={{ display: 'flex', gap: '10px' }}>
-                                        <button className="bp" style={{ background: '#c0392b' }} onClick={registrarDescanso}>
-                                            <StopCircle size={14} style={{ marginRight: '6px', verticalAlign: 'middle' }} /> Confirmar Descanso
-                                        </button>
-                                        <button className="bs" onClick={() => setMostrarDescanso(false)}>Cancelar</button>
-                                    </div>
-                                </div>
-                            )}
-
                             <div className="tbl">
-                                <div className="th"><strong>Ultimas horas registradas</strong></div>
+                                <div className="th"><strong>Horas de este periodo</strong></div>
                                 <div className="tr hdr"><span>Fecha</span><span className="w2">Maquina</span><span>Horas</span><span>Horometro fin</span><span>Valor ganado</span></div>
-                                {horas.length === 0 && <p className="vacio">Sin horas registradas - usa "Registrar Horas" arriba</p>}
-                                {horas.slice(0, 8).map((h) => (
+                                {horasDelPeriodo.length === 0 && <p className="vacio">Sin horas en este periodo — usa "Registrar Horas" arriba</p>}
+                                {horasDelPeriodo.slice(0, 8).map((h) => (
                                     <div className="tr" key={h.id}>
-                                        <span>{h.fecha}</span>
+                                        <span>{fmtFecha(h.fecha)}</span>
                                         <span className="w2">{h.maquinaNombre}</span>
                                         <span><strong>{getHrs(h)}</strong> hrs</span>
                                         <span>{h.horometroFin || '-'}</span>
@@ -476,14 +538,13 @@ function DetalleOperador({ operador, onVolver, modoPortal = false }) {
                             <p className="fd">Las horas se acumulan en el periodo activo y actualizan el horometro de la maquina.</p>
                             <div className="fg2">
                                 <div>
-                                    <label className="fl">Maquina *</label>
-                                    <select className="fsel" value={horaForm.maquinaNombre} onChange={(e) => {
-                                        const maquina = maquinas.find((x) => x.nombre === e.target.value);
-                                        setHoraForm({ ...horaForm, maquinaNombre: e.target.value, horometroInicio: maquina?.horometroActual || '' });
-                                    }}>
-                                        <option value="">Selecciona...</option>
-                                        {maquinas.map((m) => <option key={m.id}>{m.nombre}</option>)}
-                                    </select>
+                                    <label className="fl">Máquina asignada</label>
+                                    <input
+                                        className="fi"
+                                        value={horaForm.maquinaNombre || 'Sin máquina asignada'}
+                                        readOnly
+                                        style={{ background: '#f0f4f8', cursor: 'not-allowed', color: '#4a5568' }}
+                                    />
                                 </div>
                                 <div>
                                     <label className="fl">Fecha</label>
@@ -503,11 +564,11 @@ function DetalleOperador({ operador, onVolver, modoPortal = false }) {
                             <div className="fg2">
                                 <div>
                                     <label className="fl">Horometro inicio (auto)</label>
-                                    <input className="fi" type="number" value={horaForm.horometroInicio} onChange={(e) => setHoraForm({ ...horaForm, horometroInicio: e.target.value })} placeholder="Se llena automatico" />
+                                    <input className="fi" type="number" inputMode="decimal" value={horaForm.horometroInicio} onChange={(e) => setHoraForm({ ...horaForm, horometroInicio: e.target.value })} placeholder="Se llena automatico" />
                                 </div>
                                 <div>
                                     <label className="fl">Horometro fin (opcional)</label>
-                                    <input className="fi" type="number" value={horaForm.horometroFin} onChange={(e) => setHoraForm({ ...horaForm, horometroFin: e.target.value })} placeholder="Si lo dejas vacio se suma automatico" />
+                                    <input className="fi" type="number" inputMode="decimal" value={horaForm.horometroFin} onChange={(e) => setHoraForm({ ...horaForm, horometroFin: e.target.value })} placeholder="Si lo dejas vacio se suma automatico" />
                                 </div>
                             </div>
 
@@ -524,7 +585,7 @@ function DetalleOperador({ operador, onVolver, modoPortal = false }) {
                                         return (
                                             <div className="rr">
                                                 <span>Horometro {horaForm.maquinaNombre}</span>
-                                                <span style={{ color: '#2980b9' }}>{maquina?.horometroActual || 0} -> <strong>{nuevo} hrs</strong></span>
+                                                <span style={{ color: '#2980b9' }}>{maquina?.horometroActual || 0} → <strong>{nuevo} hrs</strong></span>
                                             </div>
                                         );
                                     })()}
@@ -544,14 +605,20 @@ function DetalleOperador({ operador, onVolver, modoPortal = false }) {
                             <div className="th">
                                 <strong>Historial completo de horas - {operador.nombre}</strong>
                                 <span style={{ fontSize: '11px', color: '#6b7a8d' }}>Total: {totalHorasAcumuladas} hrs · {fmt(totalHorasAcumuladas * valorHora)}</span>
+                                <DateRangePicker desde={hrDesde} setDesde={setHrDesde} hasta={hrHasta} setHasta={setHrHasta} />
                             </div>
                             <div className="tr hdr">
-                                <span>Fecha</span><span className="w2">Maquina</span><span>Horas</span><span>$/Hora</span><span>Valor</span><span>Acc.</span>
+                                <ThHora campo="fecha">Fecha</ThHora>
+                                <ThHora campo="maquinaNombre" className="w2">Máquina</ThHora>
+                                <ThHora campo="horas">Horas</ThHora>
+                                <ThHora campo="valorHora">$/Hora</ThHora>
+                                <span>Valor</span>
+                                <span>Acc.</span>
                             </div>
-                            {horas.length === 0 && <p className="vacio">Sin horas registradas</p>}
-                            {horas.map((h) => (
+                            {horasOrdenadas.length === 0 && <p className="vacio">Sin horas registradas</p>}
+                            {pagHoras.paginados.map((h) => (
                                 <div className="tr" key={h.id}>
-                                    <span>{h.fecha}</span>
+                                    <span>{fmtFecha(h.fecha)}</span>
                                     <span className="w2">{h.maquinaNombre}</span>
                                     <span><strong>{getHrs(h)}</strong> hrs</span>
                                     <span>{fmt(h.valorHora || valorHora)}</span>
@@ -567,6 +634,7 @@ function DetalleOperador({ operador, onVolver, modoPortal = false }) {
                                     </span>
                                 </div>
                             ))}
+                            <Paginacion pagina={pagHoras.pagina} total={pagHoras.total} ir={pagHoras.ir} totalItems={horasOrdenadas.length} porPagina={20} />
                         </div>
                     )}
 
@@ -575,8 +643,8 @@ function DetalleOperador({ operador, onVolver, modoPortal = false }) {
                             <div className="ale" style={{ background: '#e8f5e9', borderColor: '#27ae60' }}>
                                 <Info size={18} />
                                 <div>
-                                    <p>Un periodo se cierra al registrar un descanso</p>
-                                    <span className="ale-desc">Cada periodo acumula horas, salario y anticipos de forma independiente.</span>
+                                    <p>Cierra el periodo activo para reiniciar las horas y el salario a cero</p>
+                                    <span className="ale-desc">El sistema guarda el resumen (horas, bruto, neto) en el historial y abre uno nuevo en cero. También se cierra automáticamente al cerrar la faena.</span>
                                 </div>
                             </div>
 
@@ -598,22 +666,32 @@ function DetalleOperador({ operador, onVolver, modoPortal = false }) {
                                             {p.estado === 'activo' ? 'En curso' : 'Cerrado'}
                                         </span>
                                     </div>
-                                    <div className="rr"><span>Inicio</span><span>{p.fechaInicio}</span></div>
-                                    {p.fechaFin && <div className="rr"><span>Fin (descanso)</span><span>{p.fechaFin}</span></div>}
+                                    <div className="rr"><span>Inicio</span><span>{fmtFecha(p.fechaInicio)}</span></div>
+                                    {p.fechaFin && <div className="rr"><span>Fin</span><span>{fmtFecha(p.fechaFin)}</span></div>}
                                     {p.estado === 'activo' && <div className="rr"><span>Horas acumuladas</span><span><strong>{horasPeriodo} hrs</strong></span></div>}
                                     {p.horasTotal != null && p.estado !== 'activo' && <div className="rr"><span>Horas trabajadas</span><span>{p.horasTotal} hrs</span></div>}
                                     {p.salarioBruto != null && <div className="rr"><span>Salario bruto</span><span className="pos">{fmt(p.estado === 'activo' ? salarioBruto : p.salarioBruto)}</span></div>}
                                     {p.anticipos > 0 && <div className="rr"><span>Anticipos</span><span className="neg">{fmt(p.estado === 'activo' ? anticipos : p.anticipos)}</span></div>}
                                     {p.salarioNeto != null && <div className="rr"><span>Salario neto</span><span className="pos" style={{ fontWeight: '700' }}>{fmt(p.estado === 'activo' ? salarioNeto : p.salarioNeto)}</span></div>}
                                     {p.nota && <div className="rr"><span>Nota</span><span style={{ color: '#6b7a8d' }}>{p.nota}</span></div>}
-                                    {p.estado === 'activo' && (
-                                        <div style={{ marginTop: '10px', display: 'flex', gap: '8px' }}>
+                                    <div style={{ marginTop: '10px', display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+                                        {p.estado === 'activo' && (
                                             <button className="bs" style={{ fontSize: '11px' }} onClick={() => { setMostrarAnticipoForm(true); setTab(0); }}>+ Anticipo</button>
-                                            <button className="bs" style={{ fontSize: '11px', background: '#c0392b', color: '#fff', border: 'none' }} onClick={() => { setMostrarDescanso(true); setTab(0); }}>
-                                                <StopCircle size={12} style={{ marginRight: '4px', verticalAlign: 'middle' }} /> Descanso
+                                        )}
+                                        {p.estado === 'activo' && (
+                                            <button className="bp" style={{ fontSize: '11px', background: '#e74c3c', border: 'none' }} onClick={() => cerrarPeriodo(p)}>
+                                                <StopCircle size={12} style={{ marginRight: '4px', verticalAlign: 'middle' }} />
+                                                Cerrar Periodo
                                             </button>
-                                        </div>
-                                    )}
+                                        )}
+                                        <button className="icon-btn" style={{ color: '#e74c3c' }} onClick={async () => {
+                                            if (await confirm('¿Eliminar este periodo?')) {
+                                                deletePeriodoAPI(p.id).then(refrescarPeriodos).catch(console.error);
+                                            }
+                                        }}>
+                                            <Trash2 size={14} />
+                                        </button>
+                                    </div>
                                 </div>
                             ))}
                             {periodos.length === 0 && <p className="vacio">Sin periodos registrados</p>}
@@ -621,6 +699,44 @@ function DetalleOperador({ operador, onVolver, modoPortal = false }) {
                     )}
 
                     {tab === 4 && !modoPortal && (
+                        <div>
+                            <h3 style={{ display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '14px' }}><Bell size={18} /> Novedades reportadas</h3>
+                            {novedadesOp.length === 0 ? (
+                                <p className="vacio">Este operador no ha reportado novedades</p>
+                            ) : (
+                                <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
+                                    {novedadesOp.map(n => (
+                                        <div key={n.id} style={{
+                                            background: n.estado === 'revisada' ? '#f0fdf4' : '#fffbeb',
+                                            border: `1px solid ${n.estado === 'revisada' ? '#86efac' : '#fcd34d'}`,
+                                            borderRadius: '12px', padding: '14px 16px',
+                                        }}>
+                                            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px', flexWrap: 'wrap', marginBottom: '6px' }}>
+                                                <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                                                    <span style={{ fontWeight: '700', fontSize: '13px', color: '#1a2d42' }}>{n.tipo}</span>
+                                                    <span style={{ fontSize: '11px', color: '#9aa5b4' }}>·</span>
+                                                    <span style={{ fontSize: '12px', color: '#6b7a8d' }}>{n.maquinaNombre}</span>
+                                                    <span style={{ fontSize: '11px', color: '#9aa5b4' }}>·</span>
+                                                    <span style={{ fontSize: '11px', color: '#9aa5b4' }}>{fmtFecha(n.fecha)}</span>
+                                                </div>
+                                                <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                                                    {n.estado === 'revisada'
+                                                        ? <span style={{ display: 'flex', alignItems: 'center', gap: '4px', background: '#e8f5e9', color: '#27ae60', border: '1px solid #a8d5b5', borderRadius: '99px', padding: '2px 8px', fontSize: '11px', fontWeight: '600' }}><CheckCircle size={10} /> Revisada</span>
+                                                        : <button className="bp" style={{ fontSize: '11px', padding: '3px 10px' }}
+                                                            onClick={() => updateNovedadEstado(n.id, 'revisada').then(({ data }) => setNovedadesOp(prev => prev.map(x => x.id === n.id ? data : x))).catch(() => toast('Error al actualizar', 'e'))}>
+                                                            <Check size={10} style={{ marginRight: '4px', verticalAlign: 'middle' }} />Marcar revisada
+                                                          </button>}
+                                                </div>
+                                            </div>
+                                            <p style={{ fontSize: '13px', color: '#4a5568', margin: 0, lineHeight: '1.5' }}>{n.descripcion}</p>
+                                        </div>
+                                    ))}
+                                </div>
+                            )}
+                        </div>
+                    )}
+
+                    {tab === 5 && !modoPortal && (
                         <div className="fc">
                             <h3 style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
                                 <Pencil size={18} /> Editar información del operador
@@ -679,6 +795,64 @@ function DetalleOperador({ operador, onVolver, modoPortal = false }) {
                             <button className="bp" onClick={guardarEdicion}>
                                 <Check size={14} style={{ marginRight: '6px', verticalAlign: 'middle' }} /> Guardar cambios
                             </button>
+
+                            {/* ── Telegram ── */}
+                            <div style={{ marginTop: '24px', padding: '16px', background: '#f0f8ff', border: '1px solid #aed6f1', borderRadius: '10px' }}>
+                                <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '6px' }}>
+                                    <span style={{ fontSize: '16px' }}>✈</span>
+                                    <strong style={{ fontSize: '13px', color: '#1a2d42' }}>Vincular Telegram</strong>
+                                    {tgVinculado && <span style={{ fontSize: '11px', background: '#27ae60', color: '#fff', borderRadius: '10px', padding: '1px 8px' }}>Vinculado</span>}
+                                </div>
+                                <p style={{ fontSize: '12px', color: '#6b7a8d', marginBottom: '12px', lineHeight: '1.5' }}>
+                                    El operador podrá registrar horas y gastos, y adjuntar facturas directamente desde Telegram — de forma gratuita.
+                                </p>
+                                {tgDeepLink && (
+                                    <div style={{ background: '#1a2d42', borderRadius: '8px', padding: '12px 14px', marginBottom: '10px' }}>
+                                        <p style={{ fontSize: '11px', color: '#9aa5b4', margin: '0 0 10px' }}>
+                                            Comparte este enlace con el operador. Al tocarlo desde su celular, se vincula automáticamente sin escribir nada.
+                                        </p>
+                                        <div style={{ display: 'flex', gap: '8px', marginBottom: '8px' }}>
+                                            <a
+                                                href={tgDeepLink}
+                                                target="_blank"
+                                                rel="noopener noreferrer"
+                                                style={{ flex: 1, background: '#2980b9', color: '#fff', borderRadius: '6px', padding: '8px 10px', fontSize: '12px', fontWeight: '600', textDecoration: 'none', textAlign: 'center' }}
+                                            >
+                                                ✈ Abrir en Telegram
+                                            </a>
+                                            <button
+                                                onClick={() => { navigator.clipboard.writeText(tgDeepLink); toast('Enlace copiado'); }}
+                                                style={{ background: '#34495e', color: '#fff', border: 'none', borderRadius: '6px', padding: '8px 12px', fontSize: '12px', cursor: 'pointer' }}
+                                            >
+                                                Copiar
+                                            </button>
+                                        </div>
+                                        {operadorLocal.telefono && (
+                                            <a
+                                                href={`https://wa.me/57${operadorLocal.telefono.replace(/\D/g, '')}?text=${encodeURIComponent(`Hola ${operadorLocal.nombre}, toca este enlace para vincular tu Telegram con MaquiControl y registrar tus horas desde el celular:\n${tgDeepLink}`)}`}
+                                                target="_blank"
+                                                rel="noopener noreferrer"
+                                                style={{ display: 'block', background: '#27ae60', color: '#fff', borderRadius: '6px', padding: '8px 10px', fontSize: '12px', fontWeight: '600', textDecoration: 'none', textAlign: 'center' }}
+                                            >
+                                                Enviar por WhatsApp
+                                            </a>
+                                        )}
+                                        <p style={{ fontSize: '10px', color: '#6b7a8d', margin: '8px 0 0' }}>
+                                            Expira al usarse · Código: <code style={{ color: '#f5a623' }}>{tgCode}</code>
+                                        </p>
+                                    </div>
+                                )}
+                                <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+                                    <button className="bp" onClick={generarCodigoTelegram} disabled={tgCargando} style={{ fontSize: '12px' }}>
+                                        {tgCargando ? 'Generando…' : tgCode ? '↻ Nuevo código' : '✈ Generar código'}
+                                    </button>
+                                    {tgVinculado && (
+                                        <button className="bs" onClick={desvincularTelegram} style={{ fontSize: '12px', color: '#e74c3c', borderColor: '#e74c3c' }}>
+                                            Desvincular
+                                        </button>
+                                    )}
+                                </div>
+                            </div>
                         </div>
                     )}
                 </div></div>
